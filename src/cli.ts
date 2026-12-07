@@ -21,6 +21,7 @@ import {
 } from "./miner/miner.ts";
 import {
   DEFAULT_GENESIS_PPM,
+  SINGLE_MINT_PER_ADDR_PER_BLOCK_HEIGHT,
   SUBPROOF_COUNT,
 } from "./protocol/constants.ts";
 import {
@@ -487,6 +488,7 @@ export async function runLiveRpcMiner(opts: LiveCliMineOptions): Promise<{
   log(
     ` CPU Threads  : ${pool.size} worker threads | Curve θ=${meta.ppm}..${computeMaxCurvePpm(meta.ppm)} ppm (${SUBPROOF_COUNT}-part proof) | Drift=${meta.drift} blk`
   );
+  log(` Block Cap    : Max 1 mint / block / address (from Block #${SINGLE_MINT_PER_ADDR_PER_BLOCK_HEIGHT.toLocaleString()})`);
   log(` Deploy Anchor: Block #${meta.deployBlockNumber} (${meta.deployTxHash.slice(0, 18)}...)`);
   log(`================================================================`);
 
@@ -526,12 +528,13 @@ export async function runLiveRpcMiner(opts: LiveCliMineOptions): Promise<{
           ? Math.min(curveCeilingPpm, consensusEffectivePpm + 16)
           : consensusEffectivePpm;
 
-      // 1. Fetch live chain tip, pending nonce & ETH balance
-      const [latestBlk, pendingNonceHex, ethBalHex] = (await Promise.all([
+      // 1. Fetch live chain tip, confirmed/pending nonces & ETH balance
+      const [latestBlk, confirmedNonceHex, pendingNonceHex, ethBalHex] = (await Promise.all([
         rpcCall("eth_getBlockByNumber", ["latest", false]),
+        rpcCall("eth_getTransactionCount", [minerChecksum, "latest"]),
         rpcCall("eth_getTransactionCount", [minerChecksum, "pending"]),
         rpcCall("eth_getBalance", [minerChecksum, "latest"]),
-      ])) as [{ number?: string; hash?: string } | null, string, string];
+      ])) as [{ number?: string; hash?: string } | null, string, string, string];
 
       if (!latestBlk?.number || !latestBlk?.hash) {
         throw new Error("RPC returned empty latest block");
@@ -539,8 +542,23 @@ export async function runLiveRpcMiner(opts: LiveCliMineOptions): Promise<{
 
       const tipNum = BigInt(latestBlk.number);
       const tipHash = latestBlk.hash.toLowerCase();
+      const confirmedNonce = BigInt(confirmedNonceHex);
       const txNonce = BigInt(pendingNonceHex);
       const ethBalWei = BigInt(ethBalHex);
+
+      // Avoid putting 2 mints from the same address into the same Ethereum block from activation height onward
+      if (
+        canBroadcast &&
+        chainId === 1n &&
+        tipNum + 1n >= SINGLE_MINT_PER_ADDR_PER_BLOCK_HEIGHT &&
+        txNonce > confirmedNonce
+      ) {
+        log(
+          `[WAIT] ${txNonce - confirmedNonce} unconfirmed tx in mempool (max 1 mint / block / address) — waiting for L1 block confirmation...`
+        );
+        await new Promise((r) => setTimeout(r, pollConfirmMs));
+        continue;
+      }
 
       // Pre-flight ETH gas check BEFORE spending CPU cycles mining!
       if (canBroadcast && ethBalWei === 0n) {
