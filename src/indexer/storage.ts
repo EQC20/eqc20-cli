@@ -38,6 +38,7 @@ export interface BlockAtomicMutations {
 interface RawSettlementRow {
   block_number: number | bigint;
   tx_index: number;
+  log_index: number;
   tx_hash: string;
   from_addr: string | null;
   to_addr: string | null;
@@ -54,9 +55,11 @@ interface RawSettlementRow {
 }
 
 function mapRawSettlementRow(r: RawSettlementRow): TxSettlementRecord {
+  const logIdx = Number(r.log_index ?? -1);
   return {
     blockNumber: BigInt(r.block_number),
     transactionIndex: Number(r.tx_index),
+    ...(logIdx >= 0 ? { logIndex: logIdx } : {}),
     txHash: r.tx_hash,
     from: r.from_addr ?? undefined,
     to: r.to_addr ?? undefined,
@@ -202,6 +205,7 @@ export class SqliteStateStore {
       CREATE TABLE IF NOT EXISTS settlements (
         block_number INTEGER NOT NULL,
         tx_index INTEGER NOT NULL,
+        log_index INTEGER NOT NULL DEFAULT -1,
         tx_hash TEXT NOT NULL,
         from_addr TEXT,
         to_addr TEXT,
@@ -215,15 +219,8 @@ export class SqliteStateStore {
         clamped INTEGER,
         order_id TEXT,
         price_wei TEXT,
-        PRIMARY KEY (block_number, tx_index)
+        PRIMARY KEY (block_number, tx_index, log_index)
       );
-
-      CREATE INDEX IF NOT EXISTS idx_settlements_from
-        ON settlements (from_addr, block_number DESC, tx_index DESC);
-      CREATE INDEX IF NOT EXISTS idx_settlements_to
-        ON settlements (to_addr, block_number DESC, tx_index DESC);
-      CREATE INDEX IF NOT EXISTS idx_settlements_tick
-        ON settlements (tick, block_number DESC, tx_index DESC);
 
       CREATE TABLE IF NOT EXISTS market_orders (
         id TEXT PRIMARY KEY,
@@ -249,7 +246,7 @@ export class SqliteStateStore {
         ON market_orders (seller, status);
     `);
 
-    // Backwards-compatible migration for existing SQLite databases created before order_id/price_wei columns
+    // Backwards-compatible migration for existing SQLite databases created before order_id/price_wei/log_index
     const settlementCols = new Set(
       (this.db.prepare("PRAGMA table_info(settlements)").all() as Array<{ name: string }>).map(
         (c) => c.name
@@ -261,6 +258,52 @@ export class SqliteStateStore {
     if (!settlementCols.has("price_wei")) {
       this.db.exec("ALTER TABLE settlements ADD COLUMN price_wei TEXT");
     }
+    if (!settlementCols.has("log_index")) {
+      this.db.exec(`
+        BEGIN IMMEDIATE;
+        DROP INDEX IF EXISTS idx_settlements_from;
+        DROP INDEX IF EXISTS idx_settlements_to;
+        DROP INDEX IF EXISTS idx_settlements_tick;
+        ALTER TABLE settlements RENAME TO settlements_legacy_v1;
+        CREATE TABLE settlements (
+          block_number INTEGER NOT NULL,
+          tx_index INTEGER NOT NULL,
+          log_index INTEGER NOT NULL DEFAULT -1,
+          tx_hash TEXT NOT NULL,
+          from_addr TEXT,
+          to_addr TEXT,
+          op TEXT,
+          tick TEXT,
+          requested_amt TEXT,
+          applied INTEGER NOT NULL,
+          stage TEXT NOT NULL,
+          outcome TEXT NOT NULL,
+          credited_amt TEXT,
+          clamped INTEGER,
+          order_id TEXT,
+          price_wei TEXT,
+          PRIMARY KEY (block_number, tx_index, log_index)
+        );
+        INSERT INTO settlements (
+          block_number, tx_index, log_index, tx_hash, from_addr, to_addr, op, tick,
+          requested_amt, applied, stage, outcome, credited_amt, clamped, order_id, price_wei
+        )
+        SELECT
+          block_number, tx_index, -1, tx_hash, from_addr, to_addr, op, tick,
+          requested_amt, applied, stage, outcome, credited_amt, clamped, order_id, price_wei
+        FROM settlements_legacy_v1;
+        DROP TABLE settlements_legacy_v1;
+        COMMIT;
+      `);
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_settlements_from
+        ON settlements (from_addr, block_number DESC, tx_index DESC, log_index DESC);
+      CREATE INDEX IF NOT EXISTS idx_settlements_to
+        ON settlements (to_addr, block_number DESC, tx_index DESC, log_index DESC);
+      CREATE INDEX IF NOT EXISTS idx_settlements_tick
+        ON settlements (tick, block_number DESC, tx_index DESC, log_index DESC);
+    `);
 
     this.stmtInsertBlock = this.db.prepare(
       `INSERT INTO blocks (number, hash, parent_hash, timestamp, tx_count, applied_count)
@@ -292,8 +335,8 @@ export class SqliteStateStore {
     );
     this.stmtInsertSettlement = this.db.prepare(
       `INSERT INTO settlements (
-         block_number, tx_index, tx_hash, from_addr, to_addr, op, tick, requested_amt, applied, stage, outcome, credited_amt, clamped, order_id, price_wei
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         block_number, tx_index, log_index, tx_hash, from_addr, to_addr, op, tick, requested_amt, applied, stage, outcome, credited_amt, clamped, order_id, price_wei
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     this.stmtRecentBlocks = this.db.prepare(
       "SELECT number, hash, parent_hash, timestamp, tx_count, applied_count FROM blocks ORDER BY number DESC LIMIT ?"
@@ -1089,7 +1132,7 @@ export class SqliteStateStore {
     address?: string | null;
     appliedOnly?: boolean;
   }): RawSettlementRow[] {
-    const cols = `block_number, tx_index, tx_hash, from_addr, to_addr, op, tick,
+    const cols = `block_number, tx_index, log_index, tx_hash, from_addr, to_addr, op, tick,
                   requested_amt, applied, stage, outcome, credited_amt, clamped, order_id, price_wei`;
 
     // Dual-index UNION fast path for address queries: bounds each index scan to `limit` rows!
@@ -1110,7 +1153,7 @@ export class SqliteStateStore {
         }
         p.push(opts.limit);
         return {
-          sql: `SELECT * FROM (SELECT ${cols} FROM settlements WHERE ${c.join(" AND ")} ORDER BY block_number DESC, tx_index DESC LIMIT ?)`,
+          sql: `SELECT * FROM (SELECT ${cols} FROM settlements WHERE ${c.join(" AND ")} ORDER BY block_number DESC, tx_index DESC, log_index DESC LIMIT ?)`,
           params: p,
         };
       };
@@ -1122,7 +1165,7 @@ export class SqliteStateStore {
           UNION
           ${bTo.sql}
         )
-        ORDER BY block_number DESC, tx_index DESC
+        ORDER BY block_number DESC, tx_index DESC, log_index DESC
         LIMIT ?
       `;
       return this.db
@@ -1147,7 +1190,7 @@ export class SqliteStateStore {
     params.push(opts.limit);
     return this.db
       .prepare(
-        `SELECT ${cols} FROM settlements ${whereSql} ORDER BY block_number DESC, tx_index DESC LIMIT ?`
+        `SELECT ${cols} FROM settlements ${whereSql} ORDER BY block_number DESC, tx_index DESC, log_index DESC LIMIT ?`
       )
       .all(...params) as unknown as RawSettlementRow[];
   }
@@ -1382,6 +1425,7 @@ export class SqliteStateStore {
           insertSettlement.run(
             blockNumSql,
             s.transactionIndex,
+            s.logIndex ?? -1,
             s.txHash,
             s.from ?? null,
             s.to ?? null,
@@ -1671,11 +1715,11 @@ export class SqliteStateStore {
       const oldSettlementRows = this.persistSettlements
         ? (this.db
             .prepare(
-              `SELECT block_number, tx_index, tx_hash, from_addr, to_addr, op, tick,
+              `SELECT block_number, tx_index, log_index, tx_hash, from_addr, to_addr, op, tick,
                       requested_amt, applied, stage, outcome, credited_amt, clamped, order_id, price_wei
                FROM settlements
                WHERE block_number = ?
-               ORDER BY tx_index DESC`
+               ORDER BY tx_index DESC, log_index DESC`
             )
             .all(blockNumSql) as unknown as RawSettlementRow[])
         : [];

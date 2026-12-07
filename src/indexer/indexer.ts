@@ -111,6 +111,7 @@ interface VerifiedMarketCloseEvent {
   seller: string;
   buyer?: string;
   priceWei?: bigint;
+  logIndex: number;
 }
 
 function parseBytes16Topic(topic: string | undefined): string | null {
@@ -161,13 +162,13 @@ function extractVerifiedMarketCloseEvents(
       if (!id || !seller || !buyer) continue;
       if (typeof lg.data !== "string" || !/^0x[0-9a-fA-F]{128}$/.test(lg.data)) continue;
       const priceWei = BigInt("0x" + lg.data.slice(2, 66));
-      out.push({ kind: "buy", id, seller, buyer, priceWei });
+      out.push({ kind: "buy", id, seller, buyer, priceWei, logIndex: lg.logIndex ?? out.length });
     } else if (topic0 === EQC20_MARKET_TOPIC_ORDER_CANCELLED) {
       if (lg.topics.length !== 3) continue;
       const id = parseBytes16Topic(lg.topics[1]);
       const seller = parseAddressTopic(lg.topics[2]);
       if (!id || !seller) continue;
-      out.push({ kind: "unlist", id, seller });
+      out.push({ kind: "unlist", id, seller, logIndex: lg.logIndex ?? out.length });
     }
   }
 
@@ -914,6 +915,13 @@ export class Eqc20Indexer {
       tMap.set(addr, val);
     };
 
+    const extraLogSettlementsByIndex = new Map<number, TxSettlementRecord[]>();
+    const appendExtraLogSettlement = (txIdx: number, rec: TxSettlementRecord): void => {
+      const list = extraLogSettlementsByIndex.get(txIdx);
+      if (list) list.push(rec);
+      else extraLogSettlementsByIndex.set(txIdx, [rec]);
+    };
+
     const applyMarketCloseLogsForItem = (
       item: Stage2PassedItem,
       skipOrderId: string | null = null
@@ -921,13 +929,15 @@ export class Eqc20Indexer {
       if (item.marketCloseLogs.length === 0) return;
       const txIdx = item.tx.transactionIndex;
       let appliedLogOps = 0;
-      let batchBoughtAmt = 0n;
-      let batchPriceWei = 0n;
 
-      for (const ev of item.marketCloseLogs) {
+      for (let evPos = 0; evPos < item.marketCloseLogs.length; evPos++) {
+        const ev = item.marketCloseLogs[evPos]!;
         if (skipOrderId !== null && ev.id === skipOrderId) {
           continue;
         }
+        const resolvedLogIdx =
+          typeof ev.logIndex === "number" && ev.logIndex >= 0 ? ev.logIndex : evPos;
+
         if (ev.kind === "unlist") {
           const ord = getWorkingOrder(ev.id);
           if (!ord || ord.status !== "OPEN" || ord.seller !== ev.seller) {
@@ -951,22 +961,26 @@ export class Eqc20Indexer {
           metrics.appliedUnlists++;
           appliedLogOps++;
 
-          if (!item.parsed) {
-            settlementsByIndex.set(txIdx, {
-              blockNumber: blockNum,
-              transactionIndex: txIdx,
-              txHash: item.normHash,
-              from: ord.seller,
-              to: this.marketAddress,
-              op: "unlist",
-              tick: ord.tick,
-              requestedAmt: ord.amt.toString(),
-              orderId: ord.id,
-              priceWei: ord.priceWei.toString(),
-              applied: true,
-              stage: "STAGE5_COMMIT",
-              outcome: "APPLIED_UNLIST",
-            });
+          const logRec: TxSettlementRecord = {
+            blockNumber: blockNum,
+            transactionIndex: txIdx,
+            logIndex: resolvedLogIdx,
+            txHash: item.normHash,
+            from: ord.seller,
+            to: this.marketAddress,
+            op: "unlist",
+            tick: ord.tick,
+            requestedAmt: ord.amt.toString(),
+            orderId: ord.id,
+            priceWei: ord.priceWei.toString(),
+            applied: true,
+            stage: "STAGE5_COMMIT",
+            outcome: "APPLIED_UNLIST",
+          };
+          if (!item.parsed && appliedLogOps === 1) {
+            settlementsByIndex.set(txIdx, logRec);
+          } else {
+            appendExtraLogSettlement(txIdx, logRec);
           }
         } else if (ev.kind === "buy") {
           const ord = getWorkingOrder(ev.id);
@@ -998,26 +1012,28 @@ export class Eqc20Indexer {
           });
           metrics.appliedBuys++;
           appliedLogOps++;
-          batchBoughtAmt += ord.amt;
-          batchPriceWei += ord.priceWei;
 
-          if (!item.parsed) {
-            settlementsByIndex.set(txIdx, {
-              blockNumber: blockNum,
-              transactionIndex: txIdx,
-              txHash: item.normHash,
-              from: ev.buyer,
-              to: ord.seller,
-              op: "buy",
-              tick: ord.tick,
-              requestedAmt: batchBoughtAmt.toString(),
-              creditedAmt: batchBoughtAmt.toString(),
-              orderId: ord.id,
-              priceWei: batchPriceWei.toString(),
-              applied: true,
-              stage: "STAGE5_COMMIT",
-              outcome: "APPLIED_BUY",
-            });
+          const logRec: TxSettlementRecord = {
+            blockNumber: blockNum,
+            transactionIndex: txIdx,
+            logIndex: resolvedLogIdx,
+            txHash: item.normHash,
+            from: ev.buyer,
+            to: ord.seller,
+            op: "buy",
+            tick: ord.tick,
+            requestedAmt: ord.amt.toString(),
+            creditedAmt: ord.amt.toString(),
+            orderId: ord.id,
+            priceWei: ord.priceWei.toString(),
+            applied: true,
+            stage: "STAGE5_COMMIT",
+            outcome: "APPLIED_BUY",
+          };
+          if (!item.parsed && appliedLogOps === 1) {
+            settlementsByIndex.set(txIdx, logRec);
+          } else {
+            appendExtraLogSettlement(txIdx, logRec);
           }
         }
       }
@@ -1661,9 +1677,16 @@ export class Eqc20Indexer {
 
     const persistedSettlements: TxSettlementRecord[] = [];
     for (let i = 0; i < sortedTxs.length; i++) {
+      const tx = sortedTxs[i]!;
       const s = settlements[i]!;
-      if (isEqc20SettlementRelevant(sortedTxs[i]!.input, s)) {
+      if (isEqc20SettlementRelevant(tx.input, s)) {
         persistedSettlements.push(s);
+      }
+      const extras = extraLogSettlementsByIndex.get(tx.transactionIndex);
+      if (extras) {
+        for (const ex of extras) {
+          persistedSettlements.push(ex);
+        }
       }
     }
 

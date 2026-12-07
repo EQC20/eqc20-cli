@@ -165,6 +165,7 @@ export type SettlementOutcomeCode =
 export interface TxSettlementRecord {
   blockNumber: bigint;
   transactionIndex: number;
+  logIndex?: number;
   txHash: string;
   from?: string;
   to?: string | null;
