@@ -655,9 +655,7 @@ export class Eqc20Indexer {
         valBig,
         txNonce: nonceBig,
         parsed,
-        // Direct top-level `buy`/`unlist` to marketAddress is already settled by `parsed` in Stage 5
-        marketCloseLogs:
-          parsed.op === "buy" || parsed.op === "unlist" ? [] : verifiedMarketCloseLogs,
+        marketCloseLogs: verifiedMarketCloseLogs,
       });
     }
 
@@ -916,7 +914,10 @@ export class Eqc20Indexer {
       tMap.set(addr, val);
     };
 
-    const applyMarketCloseLogsForItem = (item: Stage2PassedItem): void => {
+    const applyMarketCloseLogsForItem = (
+      item: Stage2PassedItem,
+      skipOrderId: string | null = null
+    ): void => {
       if (item.marketCloseLogs.length === 0) return;
       const txIdx = item.tx.transactionIndex;
       let appliedLogOps = 0;
@@ -924,6 +925,9 @@ export class Eqc20Indexer {
       let batchPriceWei = 0n;
 
       for (const ev of item.marketCloseLogs) {
+        if (skipOrderId !== null && ev.id === skipOrderId) {
+          continue;
+        }
         if (ev.kind === "unlist") {
           const ord = getWorkingOrder(ev.id);
           if (!ord || ord.status !== "OPEN" || ord.seller !== ev.seller) {
@@ -1047,13 +1051,10 @@ export class Eqc20Indexer {
       }
     };
 
-    for (const item of stage2Survivors) {
+    const processTopLevelParsedItem = (item: Stage2PassedItem): string | null => {
       const txIdx = item.tx.transactionIndex;
       const p = item.parsed;
-      if (!p) {
-        applyMarketCloseLogsForItem(item);
-        continue;
-      }
+      if (!p) return null;
 
       if (p.op === "deploy") {
         if (getWorkingToken(p.tick)) {
@@ -1068,7 +1069,7 @@ export class Eqc20Indexer {
             stage: "STAGE5_COMMIT",
             outcome: "REJECT_TICK_EXISTS",
           });
-          continue;
+          return null;
         }
 
         const tok: TokenRecord = {
@@ -1100,13 +1101,12 @@ export class Eqc20Indexer {
           stage: "STAGE5_COMMIT",
           outcome: "APPLIED_DEPLOY",
         });
-        applyMarketCloseLogsForItem(item);
-        continue;
+        return null;
       }
 
       if (p.op === "mint") {
         // Already rejected at Stage 3?
-        if (!stage3PassedSet.has(txIdx)) continue;
+        if (!stage3PassedSet.has(txIdx)) return null;
 
         const senderTickKey = `${p.tick}:${item.normFrom}`;
         if (enforceSingleMintPerAddr && mintedSendersInBlock.has(senderTickKey)) {
@@ -1121,7 +1121,7 @@ export class Eqc20Indexer {
             stage: "STAGE5_COMMIT",
             outcome: "REJECT_ONE_MINT_PER_BLOCK",
           });
-          continue;
+          return null;
         }
 
         const tok = getWorkingToken(p.tick)!;
@@ -1139,7 +1139,7 @@ export class Eqc20Indexer {
             stage: "STAGE5_COMMIT",
             outcome: "REJECT_SUPPLY_EXHAUSTED",
           });
-          continue;
+          return null;
         }
 
         if (!qRes.passed) {
@@ -1157,7 +1157,7 @@ export class Eqc20Indexer {
             bestX: qRes.bestX,
             bestY: qRes.bestY,
           });
-          continue;
+          return null;
         }
 
         if (tok.minted >= tok.max) {
@@ -1176,7 +1176,7 @@ export class Eqc20Indexer {
             bestX: qRes.bestX,
             bestY: qRes.bestY,
           });
-          continue;
+          return null;
         }
 
         const amtBig = BigInt(p.amt);
@@ -1216,7 +1216,7 @@ export class Eqc20Indexer {
           bestX: qRes.bestX,
           bestY: qRes.bestY,
         });
-        continue;
+        return null;
       }
 
       if (p.op === "transfer") {
@@ -1232,7 +1232,7 @@ export class Eqc20Indexer {
             stage: "STAGE5_COMMIT",
             outcome: "REJECT_TICK_NOT_FOUND",
           });
-          continue;
+          return null;
         }
 
         const amtBig = BigInt(p.amt);
@@ -1249,7 +1249,7 @@ export class Eqc20Indexer {
             stage: "STAGE5_COMMIT",
             outcome: "REJECT_INSUFFICIENT_BALANCE",
           });
-          continue;
+          return null;
         }
 
         if (item.normFrom !== item.normTo) {
@@ -1277,8 +1277,7 @@ export class Eqc20Indexer {
           stage: "STAGE5_COMMIT",
           outcome: "APPLIED_TRANSFER",
         });
-        applyMarketCloseLogsForItem(item);
-        continue;
+        return null;
       }
 
       if (p.op === "list") {
@@ -1296,7 +1295,7 @@ export class Eqc20Indexer {
             stage: "STAGE5_COMMIT",
             outcome: "REJECT_TICK_NOT_FOUND",
           });
-          continue;
+          return null;
         }
         if (getWorkingOrder(p.id)) {
           metrics.stage5Rejected++;
@@ -1312,7 +1311,7 @@ export class Eqc20Indexer {
             stage: "STAGE5_COMMIT",
             outcome: "REJECT_ORDER_EXISTS",
           });
-          continue;
+          return null;
         }
 
         const amtBig = BigInt(p.amt);
@@ -1332,7 +1331,7 @@ export class Eqc20Indexer {
             stage: "STAGE5_COMMIT",
             outcome: "REJECT_INSUFFICIENT_BALANCE",
           });
-          continue;
+          return null;
         }
 
         setWorkingBalance(p.tick, item.normFrom, sellerBal - amtBig);
@@ -1373,7 +1372,7 @@ export class Eqc20Indexer {
           stage: "STAGE5_COMMIT",
           outcome: "APPLIED_LIST",
         });
-        continue;
+        return null;
       }
 
       if (p.op === "unlist") {
@@ -1391,7 +1390,7 @@ export class Eqc20Indexer {
             stage: "STAGE5_COMMIT",
             outcome: "REJECT_ORDER_NOT_FOUND",
           });
-          continue;
+          return p.id;
         }
         if (ord.status !== "OPEN") {
           metrics.stage5Rejected++;
@@ -1406,7 +1405,7 @@ export class Eqc20Indexer {
             stage: "STAGE5_COMMIT",
             outcome: "REJECT_ORDER_NOT_OPEN",
           });
-          continue;
+          return p.id;
         }
         if (ord.seller !== item.normFrom) {
           metrics.stage5Rejected++;
@@ -1421,7 +1420,7 @@ export class Eqc20Indexer {
             stage: "STAGE5_COMMIT",
             outcome: "REJECT_NOT_ORDER_SELLER",
           });
-          continue;
+          return p.id;
         }
 
         ord.status = "CANCELLED";
@@ -1454,7 +1453,7 @@ export class Eqc20Indexer {
           stage: "STAGE5_COMMIT",
           outcome: "APPLIED_UNLIST",
         });
-        continue;
+        return p.id;
       }
 
       if (p.op === "buy") {
@@ -1472,7 +1471,7 @@ export class Eqc20Indexer {
             stage: "STAGE5_COMMIT",
             outcome: "REJECT_ORDER_NOT_FOUND",
           });
-          continue;
+          return p.id;
         }
         if (ord.status !== "OPEN") {
           metrics.stage5Rejected++;
@@ -1487,7 +1486,7 @@ export class Eqc20Indexer {
             stage: "STAGE5_COMMIT",
             outcome: "REJECT_ORDER_NOT_OPEN",
           });
-          continue;
+          return p.id;
         }
         if (ord.seller === item.normFrom) {
           metrics.stage5Rejected++;
@@ -1502,7 +1501,7 @@ export class Eqc20Indexer {
             stage: "STAGE5_COMMIT",
             outcome: "REJECT_SELF_BUY",
           });
-          continue;
+          return p.id;
         }
         if (item.valBig !== ord.priceWei) {
           metrics.stage5Rejected++;
@@ -1517,7 +1516,7 @@ export class Eqc20Indexer {
             stage: "STAGE5_COMMIT",
             outcome: "REJECT_PRICE_MISMATCH",
           });
-          continue;
+          return p.id;
         }
 
         ord.status = "FILLED";
@@ -1554,7 +1553,15 @@ export class Eqc20Indexer {
           stage: "STAGE5_COMMIT",
           outcome: "APPLIED_BUY",
         });
+        return p.id;
       }
+
+      return null;
+    };
+
+    for (const item of stage2Survivors) {
+      const handledCloseOrderId = item.parsed ? processTopLevelParsedItem(item) : null;
+      applyMarketCloseLogsForItem(item, handledCloseOrderId);
     }
 
     const updatedMinted = Array.from(updatedMintedTicks).map((tick) => ({

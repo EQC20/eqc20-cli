@@ -1891,6 +1891,30 @@ export class SqliteStateStore {
   }
 
   /**
+   * Verifies that every block above `targetTipNumber` with `applied_count > 0` still retains its complete UndoLog,
+   * allowing a lossless in-place rollback without encountering pruned history.
+   */
+  canRollbackToHeight(targetTipNumber: bigint): boolean {
+    const targetSql = targetTipNumber < 0n ? -1 : Number(targetTipNumber);
+    const missingRow = this.db
+      .prepare(
+        `SELECT b.number
+         FROM blocks b
+         LEFT JOIN (
+           SELECT block_number, COUNT(*) AS cnt
+           FROM undo_logs
+           WHERE block_number > ?
+           GROUP BY block_number
+         ) u ON u.block_number = b.number
+         WHERE b.number > ?
+           AND b.applied_count != COALESCE(u.cnt, 0)
+         LIMIT 1`
+      )
+      .get(targetSql, targetSql) as { number: number | bigint } | undefined;
+    return missingRow === undefined;
+  }
+
+  /**
    * Atomically rolls back indexed blocks down to `targetTipNumber` (inclusive) via UndoLog.
    * Pass `targetTipNumber < earliest.number` (e.g. `-1n`) to roll back all blocks to empty state.
    */
