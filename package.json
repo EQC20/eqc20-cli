@@ -1,0 +1,33 @@
+{
+  "name": "eqc20-cli-miner",
+  "version": "1.1.0",
+  "description": "Official EQC-20 V1.1 Protocol &  Multi-Core CLI Miner for Ethereum Mainnet (Zero External Dependencies)",
+  "type": "module",
+  "engines": {
+    "node": "^22.21.0 || >=24.5.0"
+  },
+  "bin": {
+    "eqc20": "./src/cli.ts"
+  },
+  "scripts": {
+    "selftest": "node src/cli.ts selftest",
+    "vectors": "node src/cli.ts vectors",
+    "calibrate": "node src/cli.ts calibrate",
+    "wallet:new": "node src/cli.ts wallet",
+    "balance": "node --use-env-proxy src/cli.ts balance",
+    "holders": "node --use-env-proxy src/cli.ts holders",
+    "mine": "node --use-env-proxy src/cli.ts mine",
+    "mine:loop": "node --use-env-proxy src/cli.ts mine --loop",
+    "transfer": "node --use-env-proxy src/cli.ts transfer",
+    "demo": "node src/cli.ts demo"
+  },
+  "keywords": [
+    "eqc-20",
+    "qntm",
+    "ethereum",
+    "inscriptions",
+    "quantum-interference",
+    "cli-miner"
+  ],
+  "license": "MIT"
+}

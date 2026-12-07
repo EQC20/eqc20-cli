@@ -1,0 +1,1300 @@
+// EQC-20 V1.1 ACID SQLite State Store + Synchronized RAM Cache + UndoLog Persistence
+
+import { AsyncLocalStorage } from "node:async_hooks";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
+import type {
+  StateSnapshot,
+  StoredBlockHeader,
+  TokenRecord,
+  TxSettlementRecord,
+  UndoEntry,
+} from "./types.ts";
+
+export interface BlockAtomicMutations {
+  newTokens: TokenRecord[];
+  updatedMinted: Array<{ tick: string; minted: bigint }>;
+  updatedBalances: Array<{ tick: string; address: string; balance: bigint }>;
+  undoEntries: UndoEntry[];
+  settlements: TxSettlementRecord[];
+}
+
+interface RawSettlementRow {
+  block_number: number | bigint;
+  tx_index: number;
+  tx_hash: string;
+  from_addr: string | null;
+  to_addr: string | null;
+  op: "deploy" | "mint" | "transfer" | null;
+  tick: string | null;
+  requested_amt: string | null;
+  applied: number;
+  stage: TxSettlementRecord["stage"];
+  outcome: TxSettlementRecord["outcome"];
+  credited_amt: string | null;
+  clamped: number | null;
+}
+
+function mapRawSettlementRow(r: RawSettlementRow): TxSettlementRecord {
+  return {
+    blockNumber: BigInt(r.block_number),
+    transactionIndex: Number(r.tx_index),
+    txHash: r.tx_hash,
+    from: r.from_addr ?? undefined,
+    to: r.to_addr ?? undefined,
+    op: r.op,
+    tick: r.tick,
+    requestedAmt: r.requested_amt ?? undefined,
+    applied: r.applied === 1,
+    stage: r.stage,
+    outcome: r.outcome,
+    creditedAmt: r.credited_amt ?? undefined,
+    clamped: r.clamped === null ? undefined : r.clamped === 1,
+  };
+}
+
+function sanitizeQueryLimit(raw: number | undefined, fallback: number, max = 10_000): number {
+  if (raw === undefined || !Number.isFinite(raw)) return fallback;
+  return Math.min(max, Math.max(0, Math.trunc(raw)));
+}
+
+/**
+ * O(delta) copy-on-write undo overlay for uncommitted batches & reorgs.
+ * Never copies unchanged historical blocks, balances, or settlement rows.
+ */
+interface CommittedOverlay {
+  tip: StoredBlockHeader | null;
+  earliestNumber: bigint | null;
+  blockCount: number;
+  totalSettlements: number;
+  appliedSettlements: number;
+  survivingMaxBlock: bigint | null;
+  origBlocksByNumber: Map<bigint, StoredBlockHeader | null>;
+  origBlocksByHash: Map<string, StoredBlockHeader | null>;
+  origTokens: Map<string, TokenRecord | null>;
+  origBalances: Map<string, Map<string, bigint | null>>;
+  origBalanceTicks: Set<string>;
+  rolledBackSettlements: TxSettlementRecord[];
+}
+
+export class SqliteStateStore {
+  readonly chainId: bigint;
+  readonly undoRetentionBlocks: number;
+  private readonly db: DatabaseSync;
+  private readonly persistSettlements: boolean;
+
+  // Sub-microsecond O(1) RAM caches kept strictly synchronized with SQLite ACID commits
+  private readonly blocksByNumber = new Map<bigint, StoredBlockHeader>();
+  private readonly blocksByHash = new Map<string, StoredBlockHeader>();
+  private readonly tokens = new Map<string, TokenRecord>();
+  private readonly balances = new Map<string, Map<string, bigint>>();
+  private readonly sortedHoldersCache = new Map<string, Array<{ address: string; balance: bigint }>>();
+  private tip: StoredBlockHeader | null = null;
+  private totalSettlementsCount = 0;
+  private appliedSettlementsCount = 0;
+  private closed = false;
+
+  // Re-entrant write serialization + O(delta) MVCC snapshot isolation for concurrent readers
+  private readonly batchContext = new AsyncLocalStorage<boolean>();
+  private writeChain: Promise<void> = Promise.resolve();
+  private multiStepBatchDepth = 0;
+  private committedOverlay: CommittedOverlay | null = null;
+
+  // Cached hot-path SQLite prepared statements (compiled once per connection)
+  private readonly stmtInsertBlock: StatementSync;
+  private readonly stmtInsertToken: StatementSync;
+  private readonly stmtUpdateMinted: StatementSync;
+  private readonly stmtUpsertBalance: StatementSync;
+  private readonly stmtDeleteBalance: StatementSync;
+  private readonly stmtInsertUndo: StatementSync;
+  private readonly stmtPruneUndo: StatementSync;
+  private readonly stmtInsertSettlement: StatementSync;
+  private readonly stmtRecentBlocks: StatementSync;
+
+  constructor(options: {
+    dbPath?: string;
+    chainId: bigint | number;
+    persistSettlements?: boolean;
+    undoRetentionBlocks?: number;
+  }) {
+    this.chainId = BigInt(options.chainId);
+    this.persistSettlements = options.persistSettlements ?? true;
+    this.undoRetentionBlocks =
+      options.undoRetentionBlocks !== undefined
+        ? Math.max(0, Math.trunc(options.undoRetentionBlocks))
+        : 2000;
+    this.db = new DatabaseSync(options.dbPath ?? ":memory:");
+
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA foreign_keys = ON;
+
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS blocks (
+        number INTEGER PRIMARY KEY,
+        hash TEXT NOT NULL UNIQUE,
+        parent_hash TEXT NOT NULL,
+        timestamp INTEGER NOT NULL,
+        tx_count INTEGER NOT NULL,
+        applied_count INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tokens (
+        tick TEXT PRIMARY KEY,
+        max_supply TEXT NOT NULL,
+        lim TEXT NOT NULL,
+        minted TEXT NOT NULL,
+        ppm INTEGER NOT NULL,
+        drift INTEGER NOT NULL,
+        delay INTEGER NOT NULL,
+        deploy_tx_hash TEXT NOT NULL,
+        deploy_block_hash TEXT NOT NULL,
+        deploy_block_number INTEGER NOT NULL,
+        start_block INTEGER NOT NULL,
+        deployer TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS balances (
+        tick TEXT NOT NULL,
+        address TEXT NOT NULL,
+        balance TEXT NOT NULL,
+        PRIMARY KEY (tick, address)
+      );
+
+      CREATE TABLE IF NOT EXISTS undo_logs (
+        block_number INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        tick TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        PRIMARY KEY (block_number, seq)
+      );
+
+      CREATE TABLE IF NOT EXISTS settlements (
+        block_number INTEGER NOT NULL,
+        tx_index INTEGER NOT NULL,
+        tx_hash TEXT NOT NULL,
+        from_addr TEXT,
+        to_addr TEXT,
+        op TEXT,
+        tick TEXT,
+        requested_amt TEXT,
+        applied INTEGER NOT NULL,
+        stage TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        credited_amt TEXT,
+        clamped INTEGER,
+        PRIMARY KEY (block_number, tx_index)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_settlements_from
+        ON settlements (from_addr, block_number DESC, tx_index DESC);
+      CREATE INDEX IF NOT EXISTS idx_settlements_to
+        ON settlements (to_addr, block_number DESC, tx_index DESC);
+      CREATE INDEX IF NOT EXISTS idx_settlements_tick
+        ON settlements (tick, block_number DESC, tx_index DESC);
+    `);
+
+    this.stmtInsertBlock = this.db.prepare(
+      `INSERT INTO blocks (number, hash, parent_hash, timestamp, tx_count, applied_count)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    );
+    this.stmtInsertToken = this.db.prepare(
+      `INSERT INTO tokens (
+         tick, max_supply, lim, minted, ppm, drift, delay,
+         deploy_tx_hash, deploy_block_hash, deploy_block_number, start_block, deployer
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    this.stmtUpdateMinted = this.db.prepare(
+      `UPDATE tokens SET minted = ? WHERE tick = ?`
+    );
+    this.stmtUpsertBalance = this.db.prepare(
+      `INSERT INTO balances (tick, address, balance)
+       VALUES (?, ?, ?)
+       ON CONFLICT(tick, address) DO UPDATE SET balance = excluded.balance`
+    );
+    this.stmtDeleteBalance = this.db.prepare(
+      `DELETE FROM balances WHERE tick = ? AND address = ?`
+    );
+    this.stmtInsertUndo = this.db.prepare(
+      `INSERT INTO undo_logs (block_number, seq, kind, tick, payload_json)
+       VALUES (?, ?, ?, ?, ?)`
+    );
+    this.stmtPruneUndo = this.db.prepare(
+      `DELETE FROM undo_logs WHERE block_number <= ?`
+    );
+    this.stmtInsertSettlement = this.db.prepare(
+      `INSERT INTO settlements (
+         block_number, tx_index, tx_hash, from_addr, to_addr, op, tick, requested_amt, applied, stage, outcome, credited_amt, clamped
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    this.stmtRecentBlocks = this.db.prepare(
+      "SELECT number, hash, parent_hash, timestamp, tx_count, applied_count FROM blocks ORDER BY number DESC LIMIT ?"
+    );
+
+    this.verifyOrInitializeMeta();
+    this.hydrateCacheFromSqlite();
+  }
+
+  private verifyOrInitializeMeta(): void {
+    const row = this.db
+      .prepare("SELECT value FROM meta WHERE key = 'chain_id'")
+      .get() as { value: string } | undefined;
+
+    if (!row) {
+      this.db
+        .prepare("INSERT INTO meta (key, value) VALUES ('chain_id', ?)")
+        .run(this.chainId.toString());
+    } else if (BigInt(row.value) !== this.chainId) {
+      this.db.close();
+      throw new Error(
+        `Database chainId mismatch: persisted=${row.value}, requested=${this.chainId.toString()}`
+      );
+    }
+  }
+
+  private hydrateCacheFromSqlite(): void {
+    this.blocksByNumber.clear();
+    this.blocksByHash.clear();
+    this.tokens.clear();
+    this.balances.clear();
+    this.sortedHoldersCache.clear();
+    this.tip = null;
+
+    const blockRows = this.db
+      .prepare(
+        "SELECT number, hash, parent_hash, timestamp, tx_count, applied_count FROM blocks ORDER BY number ASC"
+      )
+      .all() as Array<{
+      number: number | bigint;
+      hash: string;
+      parent_hash: string;
+      timestamp: number;
+      tx_count: number;
+      applied_count: number;
+    }>;
+
+    for (const r of blockRows) {
+      const hdr: StoredBlockHeader = {
+        number: BigInt(r.number),
+        hash: r.hash,
+        parentHash: r.parent_hash,
+        timestamp: Number(r.timestamp),
+        txCount: Number(r.tx_count),
+        appliedCount: Number(r.applied_count),
+      };
+      this.blocksByNumber.set(hdr.number, hdr);
+      this.blocksByHash.set(hdr.hash, hdr);
+      this.tip = hdr;
+    }
+
+    const tokenRows = this.db
+      .prepare(
+        `SELECT tick, max_supply, lim, minted, ppm, drift, delay,
+                deploy_tx_hash, deploy_block_hash, deploy_block_number, start_block, deployer
+         FROM tokens`
+      )
+      .all() as Array<{
+      tick: string;
+      max_supply: string;
+      lim: string;
+      minted: string;
+      ppm: number;
+      drift: number;
+      delay: number;
+      deploy_tx_hash: string;
+      deploy_block_hash: string;
+      deploy_block_number: number | bigint;
+      start_block: number | bigint;
+      deployer: string;
+    }>;
+
+    for (const t of tokenRows) {
+      this.tokens.set(t.tick, {
+        tick: t.tick,
+        max: BigInt(t.max_supply),
+        lim: BigInt(t.lim),
+        minted: BigInt(t.minted),
+        ppm: Number(t.ppm),
+        drift: Number(t.drift),
+        delay: Number(t.delay),
+        deployTxHash: t.deploy_tx_hash,
+        deployBlockHash: t.deploy_block_hash,
+        deployBlockNumber: BigInt(t.deploy_block_number),
+        startBlock: BigInt(t.start_block),
+        deployer: t.deployer,
+      });
+    }
+
+    const balRows = this.db
+      .prepare("SELECT tick, address, balance FROM balances")
+      .all() as Array<{ tick: string; address: string; balance: string }>;
+
+    for (const b of balRows) {
+      const amt = BigInt(b.balance);
+      if (amt > 0n) {
+        this.setCachedBalance(b.tick, b.address, amt);
+      }
+    }
+
+    const totals = this.db
+      .prepare("SELECT COUNT(*) AS total, COALESCE(SUM(applied), 0) AS applied FROM settlements")
+      .get() as { total: number; applied: number };
+    this.totalSettlementsCount = Number(totals.total);
+    this.appliedSettlementsCount = Number(totals.applied);
+  }
+
+  private setCachedBalance(tick: string, address: string, balance: bigint): void {
+    this.sortedHoldersCache.delete(tick);
+    let map = this.balances.get(tick);
+    if (balance === 0n) {
+      if (map) {
+        map.delete(address);
+        if (map.size === 0) this.balances.delete(tick);
+      }
+      return;
+    }
+    if (!map) {
+      map = new Map<string, bigint>();
+      this.balances.set(tick, map);
+    }
+    map.set(address, balance);
+  }
+
+  private useCommittedSnapshot(): boolean {
+    return this.committedOverlay !== null && this.batchContext.getStore() !== true;
+  }
+
+  private ensureCommittedSnapshot(): void {
+    if (this.batchContext.getStore() !== true || this.committedOverlay !== null) {
+      return;
+    }
+    const earliest =
+      this.tip && this.blocksByNumber.size > 0
+        ? this.tip.number - BigInt(this.blocksByNumber.size - 1)
+        : null;
+
+    this.committedOverlay = {
+      tip: this.tip ? { ...this.tip } : null,
+      earliestNumber: earliest,
+      blockCount: this.blocksByNumber.size,
+      totalSettlements: this.totalSettlementsCount,
+      appliedSettlements: this.appliedSettlementsCount,
+      survivingMaxBlock: this.tip ? this.tip.number : null,
+      origBlocksByNumber: new Map(),
+      origBlocksByHash: new Map(),
+      origTokens: new Map(),
+      origBalances: new Map(),
+      origBalanceTicks: new Set(this.balances.keys()),
+      rolledBackSettlements: [],
+    };
+  }
+
+  private recordOrigBlockNumber(num: bigint): void {
+    const ov = this.committedOverlay;
+    if (!ov || ov.origBlocksByNumber.has(num)) return;
+    const cur = this.blocksByNumber.get(num);
+    ov.origBlocksByNumber.set(num, cur ? { ...cur } : null);
+  }
+
+  private recordOrigBlockHash(hash: string): void {
+    const ov = this.committedOverlay;
+    if (!ov) return;
+    const h = hash.toLowerCase();
+    if (ov.origBlocksByHash.has(h)) return;
+    const cur = this.blocksByHash.get(h);
+    ov.origBlocksByHash.set(h, cur ? { ...cur } : null);
+  }
+
+  private recordOrigToken(tick: string): void {
+    const ov = this.committedOverlay;
+    if (!ov || ov.origTokens.has(tick)) return;
+    const cur = this.tokens.get(tick);
+    ov.origTokens.set(tick, cur ? { ...cur } : null);
+  }
+
+  private recordOrigBalance(tick: string, address: string): void {
+    const ov = this.committedOverlay;
+    if (!ov) return;
+    const addr = address.toLowerCase();
+    let tickMap = ov.origBalances.get(tick);
+    if (!tickMap) {
+      tickMap = new Map();
+      ov.origBalances.set(tick, tickMap);
+    }
+    if (tickMap.has(addr)) return;
+    const cur = this.balances.get(tick)?.get(addr);
+    tickMap.set(addr, cur !== undefined ? cur : null);
+  }
+
+  getTip(): StoredBlockHeader | null {
+    const t = this.useCommittedSnapshot() ? this.committedOverlay!.tip : this.tip;
+    return t ? { ...t } : null;
+  }
+
+  getEarliestBlock(): StoredBlockHeader | null {
+    if (this.useCommittedSnapshot()) {
+      const ov = this.committedOverlay!;
+      if (!ov.tip || ov.earliestNumber === null) return null;
+      return this.getBlockByNumber(ov.earliestNumber) ?? null;
+    }
+    if (!this.tip || this.blocksByNumber.size === 0) return null;
+    const contiguousMin = this.tip.number - BigInt(this.blocksByNumber.size - 1);
+    const direct = this.blocksByNumber.get(contiguousMin);
+    if (direct) return { ...direct };
+    let minHdr: StoredBlockHeader | null = null;
+    for (const hdr of this.blocksByNumber.values()) {
+      if (!minHdr || hdr.number < minHdr.number) {
+        minHdr = hdr;
+      }
+    }
+    return minHdr ? { ...minHdr } : null;
+  }
+
+  getBlockByNumber(blockNumber: bigint): StoredBlockHeader | undefined {
+    if (this.useCommittedSnapshot()) {
+      const ov = this.committedOverlay!;
+      if (ov.origBlocksByNumber.has(blockNumber)) {
+        const orig = ov.origBlocksByNumber.get(blockNumber);
+        return orig ? { ...orig } : undefined;
+      }
+    }
+    const b = this.blocksByNumber.get(blockNumber);
+    return b ? { ...b } : undefined;
+  }
+
+  getBlockByHash(blockHash: string): StoredBlockHeader | undefined {
+    const h = blockHash.toLowerCase();
+    if (this.useCommittedSnapshot()) {
+      const ov = this.committedOverlay!;
+      if (ov.origBlocksByHash.has(h)) {
+        const orig = ov.origBlocksByHash.get(h);
+        return orig ? { ...orig } : undefined;
+      }
+    }
+    const b = this.blocksByHash.get(h);
+    return b ? { ...b } : undefined;
+  }
+
+  getToken(tick: string): TokenRecord | undefined {
+    if (this.useCommittedSnapshot()) {
+      const ov = this.committedOverlay!;
+      if (ov.origTokens.has(tick)) {
+        const orig = ov.origTokens.get(tick);
+        return orig ? { ...orig } : undefined;
+      }
+    }
+    const t = this.tokens.get(tick);
+    return t ? { ...t } : undefined;
+  }
+
+  getAllTokens(): TokenRecord[] {
+    if (this.useCommittedSnapshot()) {
+      const ov = this.committedOverlay!;
+      const allTicks = new Set<string>([...this.tokens.keys(), ...ov.origTokens.keys()]);
+      const out: TokenRecord[] = [];
+      for (const tick of allTicks) {
+        const tok = this.getToken(tick);
+        if (tok) out.push(tok);
+      }
+      return out.sort((a, b) => a.tick.localeCompare(b.tick));
+    }
+    return Array.from(this.tokens.values())
+      .map((t) => ({ ...t }))
+      .sort((a, b) => a.tick.localeCompare(b.tick));
+  }
+
+  getBalance(tick: string, address: string): bigint {
+    const addr = address.toLowerCase();
+    if (this.useCommittedSnapshot()) {
+      const tickDiff = this.committedOverlay!.origBalances.get(tick);
+      if (tickDiff && tickDiff.has(addr)) {
+        return tickDiff.get(addr) ?? 0n;
+      }
+    }
+    return this.balances.get(tick)?.get(addr) ?? 0n;
+  }
+
+  getTokenHolderCount(tick: string): number {
+    if (this.useCommittedSnapshot()) {
+      const liveMap = this.balances.get(tick);
+      const diffMap = this.committedOverlay!.origBalances.get(tick);
+      if (!liveMap && !diffMap) return 0;
+      if (!diffMap) return liveMap?.size ?? 0;
+      let count = liveMap?.size ?? 0;
+      for (const [addr, origBal] of diffMap.entries()) {
+        const currentlyHas = (liveMap?.get(addr) ?? 0n) > 0n;
+        const origHas = origBal !== null && origBal > 0n;
+        if (origHas && !currentlyHas) count++;
+        else if (!origHas && currentlyHas) count--;
+      }
+      return count;
+    }
+    return this.balances.get(tick)?.size ?? 0;
+  }
+
+  private getSortedHoldersInternal(tick: string): Array<{ address: string; balance: bigint }> {
+    if (this.useCommittedSnapshot()) {
+      const liveMap = this.balances.get(tick);
+      const diffMap = this.committedOverlay!.origBalances.get(tick);
+      if (!liveMap && !diffMap) return [];
+      const merged = new Map<string, bigint>();
+      if (liveMap) {
+        for (const [addr, bal] of liveMap.entries()) {
+          if (bal > 0n) merged.set(addr, bal);
+        }
+      }
+      if (diffMap) {
+        for (const [addr, origBal] of diffMap.entries()) {
+          if (origBal === null || origBal === 0n) {
+            merged.delete(addr);
+          } else {
+            merged.set(addr, origBal);
+          }
+        }
+      }
+      return Array.from(merged.entries())
+        .map(([address, balance]) => ({ address, balance }))
+        .sort((a, b) => (b.balance > a.balance ? 1 : b.balance < a.balance ? -1 : a.address.localeCompare(b.address)));
+    }
+    const cached = this.sortedHoldersCache.get(tick);
+    if (cached) return cached;
+    const map = this.balances.get(tick);
+    if (!map) return [];
+    const sorted = Array.from(map.entries())
+      .map(([address, balance]) => ({ address, balance }))
+      .sort((a, b) => (b.balance > a.balance ? 1 : b.balance < a.balance ? -1 : a.address.localeCompare(b.address)));
+    this.sortedHoldersCache.set(tick, sorted);
+    return sorted;
+  }
+
+  getTokenHolders(tick: string): Array<{ address: string; balance: bigint }> {
+    return this.getSortedHoldersInternal(tick).map((h) => ({ ...h }));
+  }
+
+  getTokenHoldersPage(
+    tick: string,
+    rawOffset = 0,
+    rawLimit = 50
+  ): { total: number; offset: number; limit: number; holders: Array<{ address: string; balance: bigint }> } {
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0;
+    const limit = sanitizeQueryLimit(rawLimit, 50, 200);
+    const all = this.getSortedHoldersInternal(tick);
+    const slice = limit > 0 ? all.slice(offset, offset + limit).map((h) => ({ ...h })) : [];
+    return {
+      total: all.length,
+      offset,
+      limit,
+      holders: slice,
+    };
+  }
+
+  getAddressBalances(address: string): Array<{ tick: string; balance: bigint }> {
+    const addr = address.toLowerCase();
+    const out: Array<{ tick: string; balance: bigint }> = [];
+    if (this.useCommittedSnapshot()) {
+      const ov = this.committedOverlay!;
+      const ticks = new Set<string>([...this.balances.keys(), ...ov.origBalanceTicks]);
+      for (const tick of ticks) {
+        const bal = this.getBalance(tick, addr);
+        if (bal > 0n) out.push({ tick, balance: bal });
+      }
+      return out.sort((a, b) => a.tick.localeCompare(b.tick));
+    }
+    for (const [tick, map] of this.balances.entries()) {
+      const bal = map.get(addr);
+      if (bal !== undefined && bal > 0n) {
+        out.push({ tick, balance: bal });
+      }
+    }
+    return out.sort((a, b) => a.tick.localeCompare(b.tick));
+  }
+
+  getRecentBlocks(rawLimit = 25): StoredBlockHeader[] {
+    const limit = sanitizeQueryLimit(rawLimit, 25);
+    if (limit === 0) return [];
+    if (this.useCommittedSnapshot()) {
+      const ov = this.committedOverlay!;
+      if (!ov.tip || ov.earliestNumber === null) return [];
+      const out: StoredBlockHeader[] = [];
+      for (let n = ov.tip.number; n >= ov.earliestNumber && out.length < limit; n--) {
+        const hdr = this.getBlockByNumber(n);
+        if (hdr) out.push(hdr);
+      }
+      return out;
+    }
+    const rows = this.stmtRecentBlocks.all(limit) as Array<{
+      number: number | bigint;
+      hash: string;
+      parent_hash: string;
+      timestamp: number;
+      tx_count: number;
+      applied_count: number;
+    }>;
+
+    return rows.map((r) => ({
+      number: BigInt(r.number),
+      hash: r.hash,
+      parentHash: r.parent_hash,
+      timestamp: Number(r.timestamp),
+      txCount: Number(r.tx_count),
+      appliedCount: Number(r.applied_count),
+    }));
+  }
+
+  private querySqliteSettlements(opts: {
+    limit: number;
+    maxBlock?: number;
+    tick?: string | null;
+    address?: string | null;
+    appliedOnly?: boolean;
+  }): RawSettlementRow[] {
+    const cols = `block_number, tx_index, tx_hash, from_addr, to_addr, op, tick,
+                  requested_amt, applied, stage, outcome, credited_amt, clamped`;
+
+    // Dual-index UNION fast path for address queries: bounds each index scan to `limit` rows!
+    if (opts.address) {
+      const buildBranch = (col: "from_addr" | "to_addr") => {
+        const c: string[] = [`${col} = ?`];
+        const p: Array<string | number> = [opts.address!];
+        if (opts.maxBlock !== undefined) {
+          c.push("block_number <= ?");
+          p.push(opts.maxBlock);
+        }
+        if (opts.tick) {
+          c.push("tick = ?");
+          p.push(opts.tick);
+        }
+        if (opts.appliedOnly) {
+          c.push("applied = 1");
+        }
+        p.push(opts.limit);
+        return {
+          sql: `SELECT * FROM (SELECT ${cols} FROM settlements WHERE ${c.join(" AND ")} ORDER BY block_number DESC, tx_index DESC LIMIT ?)`,
+          params: p,
+        };
+      };
+      const bFrom = buildBranch("from_addr");
+      const bTo = buildBranch("to_addr");
+      const unionSql = `
+        SELECT ${cols} FROM (
+          ${bFrom.sql}
+          UNION
+          ${bTo.sql}
+        )
+        ORDER BY block_number DESC, tx_index DESC
+        LIMIT ?
+      `;
+      return this.db
+        .prepare(unionSql)
+        .all(...bFrom.params, ...bTo.params, opts.limit) as unknown as RawSettlementRow[];
+    }
+
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (opts.maxBlock !== undefined) {
+      clauses.push("block_number <= ?");
+      params.push(opts.maxBlock);
+    }
+    if (opts.tick) {
+      clauses.push("tick = ?");
+      params.push(opts.tick);
+    }
+    if (opts.appliedOnly) {
+      clauses.push("applied = 1");
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    params.push(opts.limit);
+    return this.db
+      .prepare(
+        `SELECT ${cols} FROM settlements ${whereSql} ORDER BY block_number DESC, tx_index DESC LIMIT ?`
+      )
+      .all(...params) as unknown as RawSettlementRow[];
+  }
+
+  getRecentSettlements(opts?: {
+    limit?: number;
+    tick?: string;
+    address?: string;
+    appliedOnly?: boolean;
+  }): TxSettlementRecord[] {
+    const limit = sanitizeQueryLimit(opts?.limit, 50);
+    if (limit === 0) return [];
+    const filterTick = opts?.tick ? opts.tick.toUpperCase() : null;
+    const filterAddr = opts?.address ? opts.address.toLowerCase() : null;
+
+    if (this.useCommittedSnapshot()) {
+      const ov = this.committedOverlay!;
+      const out: TxSettlementRecord[] = [];
+
+      // 1. Scan only the few rows belonging to blocks rolled back in this uncommitted batch
+      for (const s of ov.rolledBackSettlements) {
+        if (filterTick && s.tick !== filterTick) continue;
+        if (filterAddr && s.from !== filterAddr && s.to !== filterAddr) continue;
+        if (opts?.appliedOnly && !s.applied) continue;
+        out.push({ ...s });
+        if (out.length >= limit) return out;
+      }
+
+      // 2. Query surviving untouched historical blocks directly via SQLite B-tree indexes
+      if (ov.survivingMaxBlock === null) return out;
+      const rows = this.querySqliteSettlements({
+        limit: limit - out.length,
+        maxBlock: Number(ov.survivingMaxBlock),
+        tick: filterTick,
+        address: filterAddr,
+        appliedOnly: opts?.appliedOnly,
+      });
+      for (const r of rows) {
+        out.push(mapRawSettlementRow(r));
+      }
+      return out;
+    }
+
+    const rows = this.querySqliteSettlements({
+      limit,
+      tick: filterTick,
+      address: filterAddr,
+      appliedOnly: opts?.appliedOnly,
+    });
+    return rows.map(mapRawSettlementRow);
+  }
+
+  getSummaryStats(): {
+    blockCount: number;
+    tokenCount: number;
+    totalSettlements: number;
+    appliedSettlements: number;
+    rejectedSettlements: number;
+  } {
+    if (this.useCommittedSnapshot()) {
+      const ov = this.committedOverlay!;
+      return {
+        blockCount: ov.blockCount,
+        tokenCount: this.getAllTokens().length,
+        totalSettlements: ov.totalSettlements,
+        appliedSettlements: ov.appliedSettlements,
+        rejectedSettlements: ov.totalSettlements - ov.appliedSettlements,
+      };
+    }
+    return {
+      blockCount: this.blocksByNumber.size,
+      tokenCount: this.tokens.size,
+      totalSettlements: this.totalSettlementsCount,
+      appliedSettlements: this.appliedSettlementsCount,
+      rejectedSettlements: this.totalSettlementsCount - this.appliedSettlementsCount,
+    };
+  }
+
+  private nextSavepointId = 1;
+
+  async waitForIdle(): Promise<void> {
+    await this.writeChain.catch(() => {});
+  }
+
+  /**
+   * Executes a synchronous or asynchronous multi-block operation inside a serialized SQLite SAVEPOINT.
+   * Independent concurrent callers queue in FIFO order so SAVEPOINTs never cross-rollback each other,
+   * while nested calls inside the same async context execute re-entrantly.
+   */
+  async runAtomicBatch<T>(
+    fn: () => Promise<T>,
+    opts?: { multiStep?: boolean }
+  ): Promise<T> {
+    const runWithSavepoint = async (): Promise<T> => {
+      if (opts?.multiStep) this.multiStepBatchDepth++;
+      const sp = `sp_batch_${this.nextSavepointId++}`;
+      this.db.exec(`SAVEPOINT ${sp}`);
+      try {
+        const out = await fn();
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        return out;
+      } catch (err) {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        this.hydrateCacheFromSqlite();
+        throw err;
+      } finally {
+        if (opts?.multiStep) this.multiStepBatchDepth--;
+      }
+    };
+
+    if (this.batchContext.getStore() === true) {
+      return runWithSavepoint();
+    }
+
+    const prev = this.writeChain;
+    let releaseLock!: () => void;
+    this.writeChain = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+
+    await prev.catch(() => {});
+    try {
+      return await this.batchContext.run(true, async () => {
+        try {
+          return await runWithSavepoint();
+        } finally {
+          this.committedOverlay = null;
+        }
+      });
+    } finally {
+      releaseLock();
+    }
+  }
+
+  /**
+   * Atomically persists a validated block, its state mutations, and its UndoLog entries.
+   */
+  commitBlock(header: StoredBlockHeader, mutations: BlockAtomicMutations): void {
+    if (this.multiStepBatchDepth > 0 || this.committedOverlay !== null) {
+      this.ensureCommittedSnapshot();
+    }
+    const {
+      stmtInsertBlock: insertBlock,
+      stmtInsertToken: insertToken,
+      stmtUpdateMinted: updateMinted,
+      stmtUpsertBalance: upsertBalance,
+      stmtDeleteBalance: deleteBalance,
+      stmtInsertUndo: insertUndo,
+      stmtInsertSettlement: insertSettlement,
+    } = this;
+
+    const blockNumSql = Number(header.number);
+
+    const sp = `sp_commit_${this.nextSavepointId++}`;
+    this.db.exec(`SAVEPOINT ${sp}`);
+    try {
+      insertBlock.run(
+        blockNumSql,
+        header.hash,
+        header.parentHash,
+        header.timestamp,
+        header.txCount,
+        header.appliedCount
+      );
+
+      for (const tok of mutations.newTokens) {
+        insertToken.run(
+          tok.tick,
+          tok.max.toString(),
+          tok.lim.toString(),
+          tok.minted.toString(),
+          tok.ppm,
+          tok.drift,
+          tok.delay,
+          tok.deployTxHash,
+          tok.deployBlockHash,
+          Number(tok.deployBlockNumber),
+          Number(tok.startBlock),
+          tok.deployer
+        );
+      }
+
+      for (const m of mutations.updatedMinted) {
+        updateMinted.run(m.minted.toString(), m.tick);
+      }
+
+      for (const b of mutations.updatedBalances) {
+        if (b.balance === 0n) {
+          deleteBalance.run(b.tick, b.address);
+        } else {
+          upsertBalance.run(b.tick, b.address, b.balance.toString());
+        }
+      }
+
+      for (let seq = 0; seq < mutations.undoEntries.length; seq++) {
+        const u = mutations.undoEntries[seq]!;
+        insertUndo.run(blockNumSql, seq, u.kind, u.tick, JSON.stringify(u));
+      }
+
+      if (this.undoRetentionBlocks > 0) {
+        const pruneCutoff = blockNumSql - this.undoRetentionBlocks;
+        if (pruneCutoff >= 0) {
+          this.stmtPruneUndo.run(pruneCutoff);
+        }
+      }
+
+      if (this.persistSettlements) {
+        for (const s of mutations.settlements) {
+          insertSettlement.run(
+            blockNumSql,
+            s.transactionIndex,
+            s.txHash,
+            s.from ?? null,
+            s.to ?? null,
+            s.op,
+            s.tick,
+            s.requestedAmt ?? null,
+            s.applied ? 1 : 0,
+            s.stage,
+            s.outcome,
+            s.creditedAmt ?? null,
+            s.clamped === undefined ? null : s.clamped ? 1 : 0
+          );
+        }
+      }
+
+      this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+    } catch (err) {
+      this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+      this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      throw err;
+    }
+
+    // Record O(delta) copy-on-write pre-images before mutating RAM caches
+    const storedHdr: StoredBlockHeader = { ...header };
+    this.recordOrigBlockNumber(storedHdr.number);
+    this.recordOrigBlockHash(storedHdr.hash);
+    for (const tok of mutations.newTokens) {
+      this.recordOrigToken(tok.tick);
+    }
+    for (const m of mutations.updatedMinted) {
+      this.recordOrigToken(m.tick);
+    }
+    for (const b of mutations.updatedBalances) {
+      this.recordOrigBalance(b.tick, b.address);
+    }
+
+    this.blocksByNumber.set(storedHdr.number, storedHdr);
+    this.blocksByHash.set(storedHdr.hash, storedHdr);
+    this.tip = storedHdr;
+
+    for (const tok of mutations.newTokens) {
+      this.tokens.set(tok.tick, { ...tok });
+    }
+    for (const m of mutations.updatedMinted) {
+      const existing = this.tokens.get(m.tick);
+      if (existing) {
+        existing.minted = m.minted;
+      }
+    }
+    for (const b of mutations.updatedBalances) {
+      this.setCachedBalance(b.tick, b.address, b.balance);
+    }
+    if (this.persistSettlements) {
+      this.totalSettlementsCount += mutations.settlements.length;
+      for (const s of mutations.settlements) {
+        if (s.applied) this.appliedSettlementsCount++;
+      }
+    }
+  }
+
+  /**
+   * Atomically rolls back the current highest block using persisted UndoLog entries
+   * in strict reverse execution order (Section 2.5.3).
+   */
+  rollbackTipBlock(): { rolledBack: StoredBlockHeader; undoneOps: number } {
+    if (!this.tip) {
+      throw new Error("Cannot rollback: state store has no indexed blocks");
+    }
+    this.ensureCommittedSnapshot();
+    const target = this.tip;
+    const blockNumSql = Number(target.number);
+
+    const undoRows = this.db
+      .prepare(
+        "SELECT seq, payload_json FROM undo_logs WHERE block_number = ? ORDER BY seq DESC"
+      )
+      .all(blockNumSql) as Array<{ seq: number; payload_json: string }>;
+
+    const undoEntries: UndoEntry[] = undoRows.map(
+      (r) => JSON.parse(r.payload_json) as UndoEntry
+    );
+
+    if (undoEntries.length !== target.appliedCount) {
+      throw new Error(
+        `Cannot rollback finalized block #${target.number}: UndoLog pruned or incomplete (expected ${target.appliedCount} entries, found ${undoEntries.length})`
+      );
+    }
+
+    // Stage inverse state transitions in temporary working copies first to check invariants
+    const workingTokens = new Map<string, TokenRecord>();
+    for (const [k, v] of this.tokens.entries()) {
+      workingTokens.set(k, { ...v });
+    }
+    const touchedBalances = new Map<string, Map<string, bigint>>();
+
+    const getBal = (tick: string, addr: string): bigint => {
+      const touched = touchedBalances.get(tick)?.get(addr);
+      if (touched !== undefined) return touched;
+      return this.getBalance(tick, addr);
+    };
+    const setBal = (tick: string, addr: string, val: bigint): void => {
+      if (val < 0n) {
+        throw new Error(`UndoLog integrity violation: negative balance for ${tick}:${addr}`);
+      }
+      let tMap = touchedBalances.get(tick);
+      if (!tMap) {
+        tMap = new Map<string, bigint>();
+        touchedBalances.set(tick, tMap);
+      }
+      tMap.set(addr, val);
+    };
+
+    const deletedTicks = new Set<string>();
+    const updatedTicks = new Set<string>();
+
+    for (const entry of undoEntries) {
+      if (entry.kind === "transfer") {
+        if (entry.from !== entry.to) {
+          const amt = BigInt(entry.amt);
+          const toBal = getBal(entry.tick, entry.to);
+          if (toBal < amt) {
+            throw new Error(
+              `UndoLog integrity error: recipient ${entry.to} balance ${toBal} < ${amt}`
+            );
+          }
+          setBal(entry.tick, entry.to, toBal - amt);
+          setBal(entry.tick, entry.from, getBal(entry.tick, entry.from) + amt);
+        }
+      } else if (entry.kind === "mint") {
+        const credited = BigInt(entry.credited);
+        const tok = workingTokens.get(entry.tick);
+        if (!tok || tok.minted < credited) {
+          throw new Error(`UndoLog integrity error on mint rollback for ${entry.tick}`);
+        }
+        tok.minted -= credited;
+        updatedTicks.add(entry.tick);
+
+        const minerBal = getBal(entry.tick, entry.miner);
+        if (minerBal < credited) {
+          throw new Error(
+            `UndoLog integrity error: miner ${entry.miner} balance ${minerBal} < ${credited}`
+          );
+        }
+        setBal(entry.tick, entry.miner, minerBal - credited);
+      } else if (entry.kind === "deploy") {
+        const tok = workingTokens.get(entry.tick);
+        if (!tok || tok.minted !== 0n) {
+          throw new Error(
+            `UndoLog integrity error: cannot unregister ${entry.tick} with non-zero minted=${tok?.minted}`
+          );
+        }
+        workingTokens.delete(entry.tick);
+        updatedTicks.delete(entry.tick);
+        deletedTicks.add(entry.tick);
+      }
+    }
+
+    const deleteTokenSql = this.db.prepare("DELETE FROM tokens WHERE tick = ?");
+    const deleteAllTickBalancesSql = this.db.prepare("DELETE FROM balances WHERE tick = ?");
+    const updateMintedSql = this.db.prepare("UPDATE tokens SET minted = ? WHERE tick = ?");
+    const upsertBalSql = this.db.prepare(
+      `INSERT INTO balances (tick, address, balance)
+       VALUES (?, ?, ?)
+       ON CONFLICT(tick, address) DO UPDATE SET balance = excluded.balance`
+    );
+    const deleteBalSql = this.db.prepare(
+      "DELETE FROM balances WHERE tick = ? AND address = ?"
+    );
+
+    const sp = `sp_rollback_${this.nextSavepointId++}`;
+    this.db.exec(`SAVEPOINT ${sp}`);
+    try {
+      for (const tick of deletedTicks) {
+        deleteAllTickBalancesSql.run(tick);
+        deleteTokenSql.run(tick);
+      }
+      for (const tick of updatedTicks) {
+        const tok = workingTokens.get(tick)!;
+        updateMintedSql.run(tok.minted.toString(), tick);
+      }
+      for (const [tick, addrMap] of touchedBalances.entries()) {
+        if (deletedTicks.has(tick)) continue;
+        for (const [addr, bal] of addrMap.entries()) {
+          if (bal === 0n) {
+            deleteBalSql.run(tick, addr);
+          } else {
+            upsertBalSql.run(tick, addr, bal.toString());
+          }
+        }
+      }
+
+      const oldSettlementRows = this.persistSettlements
+        ? (this.db
+            .prepare(
+              `SELECT block_number, tx_index, tx_hash, from_addr, to_addr, op, tick,
+                      requested_amt, applied, stage, outcome, credited_amt, clamped
+               FROM settlements
+               WHERE block_number = ?
+               ORDER BY tx_index DESC`
+            )
+            .all(blockNumSql) as unknown as RawSettlementRow[])
+        : [];
+
+      this.db.prepare("DELETE FROM undo_logs WHERE block_number = ?").run(blockNumSql);
+      this.db.prepare("DELETE FROM settlements WHERE block_number = ?").run(blockNumSql);
+      this.db.prepare("DELETE FROM blocks WHERE number = ?").run(blockNumSql);
+
+      this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+
+      // Record O(delta) copy-on-write pre-images before mutating RAM caches
+      const ov = this.committedOverlay;
+      if (ov && ov.survivingMaxBlock !== null && target.number === ov.survivingMaxBlock) {
+        for (const r of oldSettlementRows) {
+          ov.rolledBackSettlements.push(mapRawSettlementRow(r));
+        }
+        ov.survivingMaxBlock =
+          ov.earliestNumber !== null && target.number > ov.earliestNumber
+            ? target.number - 1n
+            : null;
+      }
+
+      if (this.persistSettlements) {
+        this.totalSettlementsCount -= oldSettlementRows.length;
+        for (const r of oldSettlementRows) {
+          if (r.applied === 1) this.appliedSettlementsCount--;
+        }
+      }
+    } catch (err) {
+      this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+      this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      throw err;
+    }
+
+    // Record pre-images of modified RAM entries before applying inverse updates
+    this.recordOrigBlockNumber(target.number);
+    this.recordOrigBlockHash(target.hash);
+    for (const tick of deletedTicks) {
+      this.recordOrigToken(tick);
+      const existingBalMap = this.balances.get(tick);
+      if (existingBalMap) {
+        for (const addr of existingBalMap.keys()) {
+          this.recordOrigBalance(tick, addr);
+        }
+      }
+    }
+    for (const tick of updatedTicks) {
+      this.recordOrigToken(tick);
+    }
+    for (const [tick, addrMap] of touchedBalances.entries()) {
+      if (deletedTicks.has(tick)) continue;
+      for (const addr of addrMap.keys()) {
+        this.recordOrigBalance(tick, addr);
+      }
+    }
+
+    // Commit inverse updates to synchronized RAM cache
+    for (const tick of deletedTicks) {
+      this.tokens.delete(tick);
+      this.balances.delete(tick);
+      this.sortedHoldersCache.delete(tick);
+    }
+    for (const tick of updatedTicks) {
+      this.tokens.set(tick, workingTokens.get(tick)!);
+    }
+    for (const [tick, addrMap] of touchedBalances.entries()) {
+      if (deletedTicks.has(tick)) continue;
+      for (const [addr, bal] of addrMap.entries()) {
+        this.setCachedBalance(tick, addr, bal);
+      }
+    }
+
+    this.blocksByNumber.delete(target.number);
+    this.blocksByHash.delete(target.hash);
+    const prevTip = this.blocksByNumber.get(target.number - 1n) ?? null;
+    this.tip = prevTip;
+
+    return { rolledBack: target, undoneOps: undoEntries.length };
+  }
+
+  /**
+   * Produces a deterministic, canonical JSON-serializable snapshot of all protocol state.
+   */
+  exportSnapshot(): StateSnapshot {
+    const tokens = this.getAllTokens().map((t) => ({
+      tick: t.tick,
+      max: t.max.toString(),
+      lim: t.lim.toString(),
+      minted: t.minted.toString(),
+      ppm: t.ppm,
+      drift: t.drift,
+      delay: t.delay,
+      deployTxHash: t.deployTxHash,
+      deployBlockHash: t.deployBlockHash,
+      deployBlockNumber: t.deployBlockNumber.toString(),
+      startBlock: t.startBlock.toString(),
+      deployer: t.deployer,
+    }));
+
+    const candidateTicks = this.useCommittedSnapshot()
+      ? new Set<string>([...this.balances.keys(), ...this.committedOverlay!.origBalanceTicks])
+      : new Set<string>(this.balances.keys());
+    const balancesOut: Record<string, Record<string, string>> = {};
+    const sortedTicks = Array.from(candidateTicks).sort();
+    for (const tick of sortedTicks) {
+      const holders = this.getTokenHolders(tick);
+      if (holders.length > 0) {
+        const inner: Record<string, string> = {};
+        for (const h of holders) {
+          inner[h.address] = h.balance.toString();
+        }
+        balancesOut[tick] = inner;
+      }
+    }
+
+    const activeTip = this.getTip();
+    return {
+      chainId: this.chainId.toString(),
+      tip: activeTip
+        ? {
+            number: activeTip.number.toString(),
+            hash: activeTip.hash,
+            parentHash: activeTip.parentHash,
+          }
+        : null,
+      tokens,
+      balances: balancesOut,
+    };
+  }
+
+  /**
+   * Diagnostic integrity check asserting 100% equivalence between RAM cache and SQLite tables.
+   */
+  verifyCacheConsistency(): void {
+    const dbTokens = this.db
+      .prepare("SELECT tick, minted FROM tokens ORDER BY tick ASC")
+      .all() as Array<{ tick: string; minted: string }>;
+    if (dbTokens.length !== this.tokens.size) {
+      throw new Error(`Cache token count mismatch: sql=${dbTokens.length}, ram=${this.tokens.size}`);
+    }
+    for (const row of dbTokens) {
+      const cached = this.tokens.get(row.tick);
+      if (!cached || cached.minted.toString() !== row.minted) {
+        throw new Error(`Cache token mismatch on ${row.tick}`);
+      }
+    }
+
+    const dbBals = this.db
+      .prepare("SELECT tick, address, balance FROM balances")
+      .all() as Array<{ tick: string; address: string; balance: string }>;
+    let ramBalCount = 0;
+    for (const map of this.balances.values()) ramBalCount += map.size;
+    if (dbBals.length !== ramBalCount) {
+      throw new Error(`Cache balance count mismatch: sql=${dbBals.length}, ram=${ramBalCount}`);
+    }
+    for (const b of dbBals) {
+      if (this.getBalance(b.tick, b.address).toString() !== b.balance) {
+        throw new Error(`Cache balance mismatch for ${b.tick}:${b.address}`);
+      }
+    }
+  }
+
+  getUndoLogCount(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM undo_logs")
+      .get() as { cnt: number | bigint };
+    return Number(row.cnt);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.db.close();
+  }
+}
