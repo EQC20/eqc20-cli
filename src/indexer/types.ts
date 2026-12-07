@@ -99,6 +99,7 @@ export type SettlementOutcomeCode =
   | "REJECT_ANCHOR_DRIFT_WINDOW"
   | "REJECT_UNKNOWN_ANCHOR_BLOCK"
   | "REJECT_QUANTUM_SCORE"
+  | "REJECT_ONE_MINT_PER_BLOCK"
   | "REJECT_INSUFFICIENT_BALANCE";
 
 export interface TxSettlementRecord {

@@ -127,7 +127,7 @@ Evaluate $L\sqrt{2} \ge R$ using exact arbitrary-precision integers across five 
 2. **Deterministic Serial Execution (Stage 5):**
    - Ordered strictly by `(block.number, tx.transactionIndex)` ascending.
    - `Deploy`: First valid deployment registers `tick` (`startBlock = block.number + delay`); subsequent duplicates are rejected.
-   - `Mint`: Requires `tick` exists, `minted < max`, `amt <= lim`, `anchor >= startBlock`, and `1 <= block.number - anchor <= drift`. Valid proofs settle via `CLAMP_REMAINING`: $\text{credited} = \min(\text{amt},\ \text{max} - \text{minted})$.
+   - `Mint`: Requires `tick` exists, `minted < max`, `amt <= lim`, `anchor >= startBlock`, and `1 <= block.number - anchor <= drift`. From Mainnet Block `#26,579,170` onward (`SINGLE_MINT_PER_ADDR_PER_BLOCK_HEIGHT`), at most **one** `mint` per `(tick, tx.from)` may settle per block (subsequent mints from the same sender in the same block are rejected with `REJECT_ONE_MINT_PER_BLOCK`). Valid proofs settle via `CLAMP_REMAINING`: $\text{credited} = \min(\text{amt},\ \text{max} - \text{minted})$.
    - `Transfer`: Atomic full-amount debit/credit if sender balance $\ge \text{amt}$; otherwise rejected.
 3. **L1 Reorg Rollback:**
    - Every committed block persists parent hash linkage and reverse `UndoLog` entries; upon `parentHash` divergence, state rolls back in exact reverse execution order to the common ancestor before replaying the new canonical branch.

@@ -1,7 +1,12 @@
 // EQC-20 V1.1 5-Stage Short-Circuit Parallel Indexer & Automatic Reorg Engine (Section 2.5)
 
 import { availableParallelism } from "node:os";
-import { MAX_U64, ZERO_ADDRESS, type ParseSuccess } from "../protocol/constants.ts";
+import {
+  MAX_U64,
+  SINGLE_MINT_PER_ADDR_PER_BLOCK_HEIGHT,
+  ZERO_ADDRESS,
+  type ParseSuccess,
+} from "../protocol/constants.ts";
 import {
   formatUint32Qnonce,
   hasCandidateEnvelope,
@@ -34,6 +39,7 @@ export interface Eqc20IndexerOptions {
   pool?: QuantumWorkerPool;
   persistSettlements?: boolean;
   undoRetentionBlocks?: number;
+  singleMintPerBlockFrom?: bigint | number;
 }
 
 const HEX_DATA_PREFIX = "646174613a2c";
@@ -100,6 +106,7 @@ export class Eqc20Indexer {
   readonly store: SqliteStateStore;
   private readonly pool: QuantumWorkerPool;
   private readonly ownsPool: boolean;
+  private readonly singleMintPerBlockFrom: bigint;
 
   constructor(options: Eqc20IndexerOptions) {
     this.store = new SqliteStateStore({
@@ -111,6 +118,10 @@ export class Eqc20Indexer {
     this.ownsPool = !options.pool;
     const defaultThreads = Math.min(availableParallelism(), 8);
     this.pool = options.pool ?? new QuantumWorkerPool(options.threads ?? defaultThreads);
+    this.singleMintPerBlockFrom =
+      options.singleMintPerBlockFrom !== undefined
+        ? BigInt(options.singleMintPerBlockFrom)
+        : SINGLE_MINT_PER_ADDR_PER_BLOCK_HEIGHT;
   }
 
   getTip(): StoredBlockHeader | null {
@@ -673,13 +684,61 @@ export class Eqc20Indexer {
 
     // =========================================================================
     // STAGE 4: Stateless Multi-Core Worker Pool Parallel Quantum Evaluation
+    // When single-mint-per-address-per-block is active (blockNum >= singleMintPerBlockFrom),
+    // evaluate each sender's earliest Stage-3-passing candidate in parallel first, and only
+    // evaluate fallback candidates from the same sender if their earlier candidate failed Stage 4!
     // =========================================================================
-    metrics.stage4EvaluatedMints = parallelTasks.length;
+    const enforceSingleMintPerAddr = blockNum >= this.singleMintPerBlockFrom;
     const quantumResultsByTxIdx = new Map<number, VerifyBatchItemOutput>();
-    if (parallelTasks.length > 0) {
-      const batchOutputs = await this.pool.verifyBatch(parallelTasks);
-      for (const out of batchOutputs) {
-        quantumResultsByTxIdx.set(out.id, out);
+
+    if (!enforceSingleMintPerAddr) {
+      metrics.stage4EvaluatedMints = parallelTasks.length;
+      if (parallelTasks.length > 0) {
+        const batchOutputs = await this.pool.verifyBatch(parallelTasks);
+        for (const out of batchOutputs) {
+          quantumResultsByTxIdx.set(out.id, out);
+        }
+      }
+    } else if (parallelTasks.length > 0) {
+      const taskByTxIdx = new Map<number, VerifyBatchTaskItem>();
+      for (const t of parallelTasks) taskByTxIdx.set(t.id, t);
+
+      const queuesBySenderTick = new Map<string, VerifyBatchTaskItem[]>();
+      for (const item of stage2Survivors) {
+        if (item.parsed.op !== "mint") continue;
+        const task = taskByTxIdx.get(item.tx.transactionIndex);
+        if (!task) continue;
+        const key = `${item.parsed.tick}:${item.normFrom}`;
+        const q = queuesBySenderTick.get(key);
+        if (q) q.push(task);
+        else queuesBySenderTick.set(key, [task]);
+      }
+
+      let pendingSenders = Array.from(queuesBySenderTick.values()).map((tasks) => ({
+        tasks,
+        cursor: 0,
+      }));
+
+      while (pendingSenders.length > 0) {
+        const wave = pendingSenders.map((s) => s.tasks[s.cursor]!);
+        metrics.stage4EvaluatedMints += wave.length;
+        const outputs = await this.pool.verifyBatch(wave);
+        const outById = new Map<number, VerifyBatchItemOutput>();
+        for (const out of outputs) {
+          quantumResultsByTxIdx.set(out.id, out);
+          outById.set(out.id, out);
+        }
+        const nextPending: typeof pendingSenders = [];
+        for (const s of pendingSenders) {
+          const curTask = s.tasks[s.cursor]!;
+          const curOut = outById.get(curTask.id)!;
+          // Only evaluate a subsequent tx from the same sender if this one failed Stage 4
+          if (!curOut.passed && s.cursor + 1 < s.tasks.length) {
+            s.cursor += 1;
+            nextPending.push(s);
+          }
+        }
+        pendingSenders = nextPending;
       }
     }
 
@@ -691,6 +750,7 @@ export class Eqc20Indexer {
     const updatedMintedTicks = new Set<string>();
     const workingBalances = new Map<string, Map<string, bigint>>();
     const undoEntries: UndoEntry[] = [];
+    const mintedSendersInBlock = new Set<string>();
 
     const getWorkingToken = (tick: string): TokenRecord | undefined => {
       const local = workingTokens.get(tick);
@@ -774,7 +834,40 @@ export class Eqc20Indexer {
         // Already rejected at Stage 3?
         if (!stage3PassedSet.has(txIdx)) continue;
 
-        const qRes = quantumResultsByTxIdx.get(txIdx)!;
+        const senderTickKey = `${p.tick}:${item.normFrom}`;
+        if (enforceSingleMintPerAddr && mintedSendersInBlock.has(senderTickKey)) {
+          metrics.stage5Rejected++;
+          settlementsByIndex.set(txIdx, {
+            blockNumber: blockNum,
+            transactionIndex: txIdx,
+            txHash: item.normHash,
+            op: "mint",
+            tick: p.tick,
+            applied: false,
+            stage: "STAGE5_COMMIT",
+            outcome: "REJECT_ONE_MINT_PER_BLOCK",
+          });
+          continue;
+        }
+
+        const tok = getWorkingToken(p.tick)!;
+        const qRes = quantumResultsByTxIdx.get(txIdx);
+        if (!qRes) {
+          // Only reachable if an earlier Stage-4-passing tx from the same (tick, sender) hit supply exhaustion in this block
+          metrics.stage5Rejected++;
+          settlementsByIndex.set(txIdx, {
+            blockNumber: blockNum,
+            transactionIndex: txIdx,
+            txHash: item.normHash,
+            op: "mint",
+            tick: p.tick,
+            applied: false,
+            stage: "STAGE5_COMMIT",
+            outcome: "REJECT_SUPPLY_EXHAUSTED",
+          });
+          continue;
+        }
+
         if (!qRes.passed) {
           metrics.stage4RejectedMints++;
           settlementsByIndex.set(txIdx, {
@@ -793,7 +886,6 @@ export class Eqc20Indexer {
           continue;
         }
 
-        const tok = getWorkingToken(p.tick)!;
         if (tok.minted >= tok.max) {
           // Exhausted earlier in THIS block!
           metrics.stage5Rejected++;
@@ -820,6 +912,9 @@ export class Eqc20Indexer {
 
         tok.minted += credited;
         updatedMintedTicks.add(p.tick);
+        if (enforceSingleMintPerAddr) {
+          mintedSendersInBlock.add(senderTickKey);
+        }
 
         const prevBal = getWorkingBalance(p.tick, item.normFrom);
         setWorkingBalance(p.tick, item.normFrom, prevBal + credited);

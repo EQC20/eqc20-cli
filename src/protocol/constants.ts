@@ -10,6 +10,7 @@ export const SUBPROOF_COUNT = 4;
 export const QNONCE_HEX_LEN = SUBPROOF_COUNT * 8; // 32 lowercase hex chars (4 strictly ascending uint32s)
 export const CURVE_MAX_BONUS_BPS = 4_600; // +46% ppm ceiling at 100% minted (~4x difficulty span)
 export const DEFAULT_GENESIS_PPM = 39_000; // ~30s initial 16-thread mint -> ~120s at tail (56,940 ppm)
+export const SINGLE_MINT_PER_ADDR_PER_BLOCK_HEIGHT = 26_579_170n; // Forward-only Mainnet activation height: max 1 applied mint per address per block
 
 export const MIN_CALLDATA_BYTES = 7;
 export const MAX_CALLDATA_BYTES = 192;

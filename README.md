@@ -16,6 +16,7 @@ Official **EQC-20 V1.2** Proof-of-Interference protocol implementation and multi
 | **Per-Mint Limit (`lim`)** | `1,000` | `21,000` full lots in total |
 | **Quantum Threshold (`θ`)** | `39,000 -> 56,940 ppm` | Smooth convex supply-curve difficulty (`f(s) = (s + s^2) / 2`, ~4x PoW span from genesis to tail) |
 | **Composite Proof** | `4 sub-proofs` | 32-hex strictly ascending `uint32` 4-tuple (`n0 < n1 < n2 < n3`), Erlang-4 low-variance mint pacing |
+| **Per-Block Address Limit** | `1 mint / block / address` | Enforced from Mainnet Block `#26,579,170` onward (prevents single-wallet nonce-pipelining bursts) |
 | **Anchor Drift (`drift`)** | `32 blocks` | Proof validity window (`1 ≤ inclusionBlock - anchor ≤ 32`, ~6.4 min) |
 | **Mint Gas Cost** | `25,840 gas` | Fixed EIP-7623 self-addressed calldata cost (121 ASCII bytes, zero contract storage) |
 | **Hardware Profile** | **CPU-Friendly** | 256 KB per-thread quantum state (`16,384 × 4 × Int32`) fits inside per-core CPU L2 cache |
