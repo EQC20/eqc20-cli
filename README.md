@@ -14,7 +14,7 @@ Official **EQC-20 V1.1** Proof-of-Interference protocol implementation and multi
 | **Ticker** | `QNTM` | Genesis EQC-20 V1.1 inscription on Ethereum Mainnet (`chainId = 1`) |
 | **Max Supply** | `21,000,000` | Hard-capped total supply (`CLAMP_REMAINING` enforced on final mint) |
 | **Per-Mint Limit (`lim`)** | `1,000` | `21,000` full lots in total |
-| **Quantum Threshold (`θ`)** | `32,800 ppm` | 14-qubit 3-stage butterfly interference peak probability (`≥ 3.28%`) |
+| **Quantum Threshold (`θ`)** | `38,000 ppm` | 14-qubit 3-stage butterfly interference peak probability (`≥ 3.80%`) |
 | **Anchor Drift (`drift`)** | `32 blocks` | Proof validity window (`1 ≤ inclusionBlock - anchor ≤ 32`, ~6.4 min) |
 | **Mint Gas Cost** | `24,880 gas` | Fixed EIP-7623 self-addressed calldata cost (97 ASCII bytes, zero contract storage) |
 | **Hardware Profile** | **CPU-Friendly** | 256 KB per-thread quantum state (`16,384 × 4 × Int32`) fits inside per-core CPU L2 cache |
@@ -96,9 +96,9 @@ npm run mine:loop
 While running, the CLI streams rolling multi-core `qnonce` attempts and measured interference peaks in real time, then automatically performs pre-broadcast reorg/drift/nonce checks, signs an EIP-1559 transaction locally, broadcasts it, and waits for L1 confirmation:
 ```text
 [Round 1] Mining 1000 $QNTM | anchor=#26577815 (0x92a4f109c3b1…) | nonce=0 | bal=0.008 ETH
-  [TRY #    1,440] qnonce=0x7f3a1ec2 | peak= 14290.1 / 32,800 ppm (MISS) | best= 24910.2 ppm | 8,640/s
-  [TRY #    2,720] qnonce=0x7f3a23c2 | peak=  5931.4 / 32,800 ppm (MISS) | best= 28745.9 ppm | 8,690/s
-[HIT!] qnonce=0x7f3a2719 | peak=33882.362 ppm | 3,124 tries in 0.36s (8,677 eval/s)
+  [TRY #    1,440] qnonce=0x7f3a1ec2 | peak= 14290.1 / 38,000 ppm (MISS) | best= 24910.2 ppm | 6,640/s
+  [TRY #   42,720] qnonce=0x7f3a23c2 | peak=  5931.4 / 38,000 ppm (MISS) | best= 34745.9 ppm | 6,690/s
+[HIT!] qnonce=0x00014bf7 | peak=41502.311 ppm | 85,232 tries in 12.7s (6,711 eval/s)
 [TX SENT] 0x... — awaiting L1 confirmation...
 [CONFIRMED ✓] Minted 1000 $QNTM in Block #26577816 (gasUsed=24880)
 ```
