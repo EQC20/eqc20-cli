@@ -2,7 +2,10 @@
 
 import { availableParallelism } from "node:os";
 import { Worker } from "node:worker_threads";
-import { QuantumEvaluator } from "../protocol/quantum.ts";
+import {
+  evaluateCompositeQuantumProof,
+  QuantumEvaluator,
+} from "../protocol/quantum.ts";
 import type {
   VerifyBatchItemOutput,
   VerifyBatchTaskItem,
@@ -102,7 +105,7 @@ export class QuantumWorkerPool {
     // Inline fast path for single-item batches to skip IPC latency
     if (items.length === 1 || this.size === 1) {
       return items.map((item) => {
-        const res = this.inlineEvaluator.evaluateFastSummary(item.seed, item.ppm);
+        const res = evaluateCompositeQuantumProof(item.seeds, item.ppm, this.inlineEvaluator);
         return {
           id: item.id,
           passed: res.passed,

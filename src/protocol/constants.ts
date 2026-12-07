@@ -1,10 +1,15 @@
-// EQC-20 V1.1 Formal Protocol Constants & Types
+// EQC-20 V1.2 Formal Protocol Constants & Types
 
 export const PROTOCOL_ID = "eqc-20" as const;
-export const PROTOCOL_VERSION = "eqc-20:v1.1" as const;
+export const PROTOCOL_VERSION = "eqc-20:v1.2" as const;
 
-export const DOMAIN_TAG_BYTES: Buffer = Buffer.from("eqc-20:v1.1\x00", "ascii"); // 12 bytes
+export const DOMAIN_TAG_BYTES: Buffer = Buffer.from("eqc-20:v1.2\x00", "ascii"); // 12 bytes
 export const DATA_PREFIX_BYTES: Buffer = Buffer.from("data:,", "ascii"); // 6 bytes (0x646174613a2c)
+
+export const SUBPROOF_COUNT = 4;
+export const QNONCE_HEX_LEN = SUBPROOF_COUNT * 8; // 32 lowercase hex chars (4 strictly ascending uint32s)
+export const CURVE_MAX_BONUS_BPS = 4_600; // +46% ppm ceiling at 100% minted (~4x difficulty span)
+export const DEFAULT_GENESIS_PPM = 39_000; // ~30s initial 16-thread mint -> ~120s at tail (56,940 ppm)
 
 export const MIN_CALLDATA_BYTES = 7;
 export const MAX_CALLDATA_BYTES = 192;

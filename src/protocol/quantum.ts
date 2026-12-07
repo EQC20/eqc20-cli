@@ -1,13 +1,16 @@
 // EQC-20 V1.1 3-Stage Butterfly Interference Engine & Exact i256 Comparator (Sections 2.3 & 2.4)
 
 import {
+  CURVE_MAX_BONUS_BPS,
   DENOM,
   DETECTOR_COUNT,
   DIM,
   GALOIS_MAX_ABS_COMPONENT,
+  MAX_PPM,
   QUBITS,
   SCALE,
   STAGES,
+  SUBPROOF_COUNT,
   type QuantumEvaluationResult,
   type QuantumScoreSummary,
   type StageGateSchedule,
@@ -36,6 +39,37 @@ export function checkAmplitudeThreshold(X: bigint, Y: bigint, ppm: number): bool
   const L = SCALE * Y;
   const R = BigInt(ppm) * DENOM - SCALE * X;
   return compareLsqrt2GeR(L, R);
+}
+
+/**
+ * Deterministic Supply-Curve Difficulty (EQC-20 V1.2):
+ * Evaluates smooth convex curve f(s) = (s + s^2) / 2 where s = clamp(minted, 0, max) / max,
+ * scaling the required threshold from `basePpm` (at 0% minted) to
+ * `min(MAX_PPM, basePpm + floor(basePpm * 4600 / 10000))` near 100% minted (~4x expected PoW work).
+ * Uses 100% exact BigInt integer arithmetic — zero floating-point operations.
+ */
+export function computeEffectivePpm(
+  basePpm: number,
+  minted: bigint | string | number,
+  max: bigint | string | number
+): number {
+  const base = BigInt(Math.trunc(basePpm));
+  const clampedBase = base > BigInt(MAX_PPM) ? BigInt(MAX_PPM) : base < 1n ? 1n : base;
+  const maxBig = BigInt(max);
+  if (maxBig <= 0n) return Number(clampedBase);
+  let m = BigInt(minted);
+  if (m <= 0n) return Number(clampedBase);
+  if (m > maxBig) m = maxBig;
+
+  const deltaMax = (clampedBase * BigInt(CURVE_MAX_BONUS_BPS)) / 10_000n;
+  const numerator = deltaMax * (m * maxBig + m * m);
+  const denominator = 2n * maxBig * maxBig;
+  const effective = clampedBase + numerator / denominator;
+  return effective > BigInt(MAX_PPM) ? MAX_PPM : Number(effective);
+}
+
+export function computeMaxCurvePpm(basePpm: number): number {
+  return computeEffectivePpm(basePpm, 1n, 1n);
 }
 
 /**
@@ -650,4 +684,48 @@ export function inspectQuantumProof(
 ): QuantumSpectrumInspection {
   const base = defaultEvaluator.evaluate(seed32, targetPpm);
   return defaultEvaluator.buildSpectrumFromLastState(base, targetPpm);
+}
+
+/**
+ * Evaluates all 4 sub-nonce Seeds of a V1.2 composite proof against `targetPpm`.
+ * Short-circuits on the first failing sub-nonce; when all 4 pass, returns the bottleneck
+ * (minimum-peak) sub-proof summary so `checkAmplitudeThreshold(bestX, bestY, targetPpm) === passed`.
+ */
+export function evaluateCompositeQuantumProof(
+  seeds: readonly Uint8Array[],
+  targetPpm: number,
+  evaluator: QuantumEvaluator = defaultEvaluator
+): QuantumScoreSummary & { failedSubIndex: number; bottleneckSubIndex: number } {
+  if (seeds.length !== SUBPROOF_COUNT) {
+    throw new Error(`Composite proof requires ${SUBPROOF_COUNT} seeds, got ${seeds.length}`);
+  }
+  let bottleneck: QuantumScoreSummary | null = null;
+  let bottleneckIdx = 0;
+
+  for (let k = 0; k < SUBPROOF_COUNT; k++) {
+    const res = evaluator.evaluateFastSummary(seeds[k]!, targetPpm);
+    if (!res.passed) {
+      return {
+        ...res,
+        passed: false,
+        failedSubIndex: k,
+        bottleneckSubIndex: k,
+      };
+    }
+    if (
+      bottleneck === null ||
+      // Exact integer comparison: res.X + res.Y*sqrt(2) < bottleneck.X + bottleneck.Y*sqrt(2)
+      !compareLsqrt2GeR(res.bestY - bottleneck.bestY, bottleneck.bestX - res.bestX)
+    ) {
+      bottleneck = res;
+      bottleneckIdx = k;
+    }
+  }
+
+  return {
+    ...bottleneck!,
+    passed: true,
+    failedSubIndex: -1,
+    bottleneckSubIndex: bottleneckIdx,
+  };
 }

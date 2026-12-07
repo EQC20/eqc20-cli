@@ -1,14 +1,14 @@
-// EQC-20 V1.1 Dedicated Worker Thread: Verification, Atomic Work-Stealing Mining & Calibration
+// EQC-20 V1.2 Dedicated Worker Thread: Composite Verification, Atomic Work-Stealing Mining & Calibration
 
 import { parentPort } from "node:worker_threads";
 import type { SeedContextBase } from "../protocol/constants.ts";
 import { formatUint32Qnonce } from "../protocol/parser.ts";
-import { QuantumEvaluator } from "../protocol/quantum.ts";
+import { evaluateCompositeQuantumProof, QuantumEvaluator } from "../protocol/quantum.ts";
 import { PrepackedSeedBuilder } from "../protocol/seed.ts";
 
 export interface VerifyBatchTaskItem {
   id: number;
-  seed: Uint8Array;
+  seeds: Uint8Array[];
   ppm: number;
 }
 
@@ -113,7 +113,7 @@ if (parentPort) {
         const results: VerifyBatchItemOutput[] = [];
         for (let i = 0; i < msg.items.length; i++) {
           const item = msg.items[i]!;
-          const res = evaluator.evaluateFastSummary(item.seed, item.ppm);
+          const res = evaluateCompositeQuantumProof(item.seeds, item.ppm, evaluator);
           results.push({
             id: item.id,
             passed: res.passed,
@@ -191,7 +191,7 @@ if (parentPort) {
           if (
             chunkEvaluated > 0 &&
             shared.length >= 6 &&
-            Atomics.load(shared, SLOT_FOUND_COUNT) === 0n
+            Atomics.load(shared, SLOT_STOP_FLAG) === 0n
           ) {
             const peakTenths = evaluator.sampleLastPeakTenths();
             const packedLatest =

@@ -1,7 +1,7 @@
 {
   "name": "eqc20-cli-miner",
-  "version": "1.1.0",
-  "description": "Official EQC-20 V1.1 Protocol &  Multi-Core CLI Miner for Ethereum Mainnet (Zero External Dependencies)",
+  "version": "1.2.0",
+  "description": "Official EQC-20 V1.2 Protocol & $QNTM Multi-Core CLI Miner for Ethereum Mainnet (Zero External Dependencies)",
   "type": "module",
   "engines": {
     "node": "^22.21.0 || >=24.5.0"

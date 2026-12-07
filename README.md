@@ -1,6 +1,6 @@
-# EQC-20 V1.1 Protocol & `$QNTM` CLI Miner
+# EQC-20 V1.2 Protocol & `$QNTM` CLI Miner
 
-Official **EQC-20 V1.1** Proof-of-Interference protocol implementation and multi-core **`$QNTM` CLI Miner** for Ethereum Mainnet (pure Node.js / TypeScript, **zero third-party runtime dependencies**).
+Official **EQC-20 V1.2** Proof-of-Interference protocol implementation and multi-core **`$QNTM` CLI Miner** for Ethereum Mainnet (pure Node.js / TypeScript, **zero third-party runtime dependencies**).
 
 - **Web Console & Live Explorer**: [https://eqc20.com](https://eqc20.com)
 - **Formal Protocol Specification**: [docs/SPEC-V1.1.md](./docs/SPEC-V1.1.md)
@@ -11,12 +11,13 @@ Official **EQC-20 V1.1** Proof-of-Interference protocol implementation and multi
 
 | Parameter | Value | Description |
 | :--- | :--- | :--- |
-| **Ticker** | `QNTM` | Genesis EQC-20 V1.1 inscription on Ethereum Mainnet (`chainId = 1`) |
+| **Ticker** | `QNTM` | Genesis EQC-20 V1.2 inscription on Ethereum Mainnet (`chainId = 1`) |
 | **Max Supply** | `21,000,000` | Hard-capped total supply (`CLAMP_REMAINING` enforced on final mint) |
 | **Per-Mint Limit (`lim`)** | `1,000` | `21,000` full lots in total |
-| **Quantum Threshold (`θ`)** | `38,000 ppm` | 14-qubit 3-stage butterfly interference peak probability (`≥ 3.80%`) |
+| **Quantum Threshold (`θ`)** | `39,000 -> 56,940 ppm` | Smooth convex supply-curve difficulty (`f(s) = (s + s^2) / 2`, ~4x PoW span from genesis to tail) |
+| **Composite Proof** | `4 sub-proofs` | 32-hex strictly ascending `uint32` 4-tuple (`n0 < n1 < n2 < n3`), Erlang-4 low-variance mint pacing |
 | **Anchor Drift (`drift`)** | `32 blocks` | Proof validity window (`1 ≤ inclusionBlock - anchor ≤ 32`, ~6.4 min) |
-| **Mint Gas Cost** | `24,880 gas` | Fixed EIP-7623 self-addressed calldata cost (97 ASCII bytes, zero contract storage) |
+| **Mint Gas Cost** | `25,840 gas` | Fixed EIP-7623 self-addressed calldata cost (121 ASCII bytes, zero contract storage) |
 | **Hardware Profile** | **CPU-Friendly** | 256 KB per-thread quantum state (`16,384 × 4 × Int32`) fits inside per-core CPU L2 cache |
 
 ---
@@ -60,7 +61,7 @@ Copy `.env.example` to `.env`:
 npm run wallet:new
 ```
 1. Copy the generated `Private Key (0x...)` into `.env` under `EQC20_PRIVATE_KEY=`.
-2. Send a small amount of **Ethereum Mainnet ETH** to the generated `Address (0x...)` to cover L1 minting gas (`24,880 gas` per mint — at `1 gwei`, each mint costs `~0.000025 ETH`, so `0.003 - 0.01 ETH` covers hundreds of mints).
+2. Send a small amount of **Ethereum Mainnet ETH** to the generated `Address (0x...)` to cover L1 minting gas (`25,840 gas` per mint — at `1 gwei`, each mint costs `~0.000026 ETH`, so `0.003 - 0.01 ETH` covers hundreds of mints).
 
 ### Step 3: Configure Your Ethereum Mainnet RPC Endpoint
 
@@ -93,14 +94,14 @@ npm run mine
 npm run mine:loop
 ```
 
-While running, the CLI streams rolling multi-core `qnonce` attempts and measured interference peaks in real time, then automatically performs pre-broadcast reorg/drift/nonce checks, signs an EIP-1559 transaction locally, broadcasts it, and waits for L1 confirmation:
+While running, the CLI streams rolling multi-core sub-nonce attempts, sub-proof locks (`0/4` -> `4/4`), and measured interference peaks in real time, then automatically performs pre-broadcast reorg/drift/nonce checks, signs an EIP-1559 transaction locally, broadcasts it, and waits for L1 confirmation:
 ```text
-[Round 1] Mining 1000 $QNTM | anchor=#26577815 (0x92a4f109c3b1…) | nonce=0 | bal=0.008 ETH
-  [TRY #    1,440] qnonce=0x7f3a1ec2 | peak= 14290.1 / 38,000 ppm (MISS) | best= 24910.2 ppm | 6,640/s
-  [TRY #   42,720] qnonce=0x7f3a23c2 | peak=  5931.4 / 38,000 ppm (MISS) | best= 34745.9 ppm | 6,690/s
-[HIT!] qnonce=0x00014bf7 | peak=41502.311 ppm | 85,232 tries in 12.7s (6,711 eval/s)
+[Round 1] Mining 1000 $QNTM | θ=39,000 ppm | anchor=#26578500 (0x92a4f109c3b1…) | nonce=0 | bal=0.008 ETH
+  [TRY #   68,160 | 1/4] sub=0x7f3a1ec2 | peak= 14290.1 / 39,000 ppm | best= 44685.2 ppm | 9,640/s
+  [TRY #  214,720 | 3/4] sub=0x7f3a23c2 | peak=  5931.4 / 39,000 ppm | best= 54244.2 ppm | 9,690/s
+[HIT! 4/4] qnonce=00001862000049760000dcc700010c9d | minPeak=39438.971 ppm | 285,232 tries in 29.4s (9,701 eval/s)
 [TX SENT] 0x... — awaiting L1 confirmation...
-[CONFIRMED ✓] Minted 1000 $QNTM in Block #26577816 (gasUsed=24880)
+[CONFIRMED ✓] Minted 1000 $QNTM in Block #26578503 (gasUsed=25840)
 ```
 
 ---
@@ -121,7 +122,7 @@ While running, the CLI streams rolling multi-core `qnonce` attempts and measured
 | `npm run mine -- --dry-run` | Mine 1 valid proof against live Mainnet anchor blocks **without** broadcasting or spending ETH |
 | `npm run mine -- --offline` | Run a local offline multi-core CPU benchmark (no RPC or wallet required) |
 | `npm run transfer -- --to 0xRecipient --amt 1000` | Sign and broadcast an on-chain EQC-20 transfer of `1,000 QNTM` |
-| `npm run selftest` | Run canonical protocol self-tests (Appendix C, Appendix D `J01-J09`, Galois bounds) |
+| `npm run selftest` | Run canonical protocol self-tests (Appendix C, Appendix D `J01-J11`, Curve & Galois bounds) |
 
 ---
 

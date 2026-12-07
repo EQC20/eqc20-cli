@@ -1,13 +1,18 @@
-// EQC-20 V1.1 High-Performance Multi-Threaded Miner & Empirical Difficulty Calibrator
+// EQC-20 V1.2 High-Performance Multi-Threaded 4-Subproof Miner & Empirical Difficulty Calibrator
 
 import { performance } from "node:perf_hooks";
-import type { GasEstimate, SeedContextBase } from "../protocol/constants.ts";
+import { SUBPROOF_COUNT, type GasEstimate, type SeedContextBase } from "../protocol/constants.ts";
 import {
   encodeMintCalldata,
+  formatCompositeQnonce,
   formatUint32Qnonce,
   normalizeAddress20,
 } from "../protocol/parser.ts";
-import { approximatePeakPpm, evaluateQuantumScore } from "../protocol/quantum.ts";
+import {
+  approximatePeakPpm,
+  compareLsqrt2GeR,
+  evaluateQuantumScore,
+} from "../protocol/quantum.ts";
 import { deriveSeed } from "../protocol/seed.ts";
 import { QuantumWorkerPool } from "../worker/pool.ts";
 import type { WorkerMineFoundItem } from "../worker/quantum-worker.ts";
@@ -21,6 +26,8 @@ export interface MineProgressSample {
   bestQnonce: string;
   bestPeakPpm: number;
   targetPpm: number;
+  subProofsFound: number;
+  subProofsTarget: number;
 }
 
 export interface MineJobParams extends SeedContextBase {
@@ -43,6 +50,9 @@ export interface MineJobParams extends SeedContextBase {
 export interface MinedSolution {
   qnonce: string;
   qnonceUint32: number;
+  subNonces: [string, string, string, string];
+  subNonceUint32s: [number, number, number, number];
+  subPeaksPpm: [number, number, number, number];
   seedHex: string;
   detectors: number[];
   bestDetector: number;
@@ -124,7 +134,8 @@ export function computeWilson95CI(hits: number, samples: number): [number, numbe
 export async function mineQuantumProof(params: MineJobParams): Promise<MineResult> {
   const startNonce = (params.startNonce ?? 0) >>> 0;
   const maxNonces = Math.min(params.maxNonces ?? 0x1_0000_0000, 0x1_0000_0000);
-  const targetSolutions = Math.max(1, params.targetSolutions ?? 1);
+  const targetCompositeSolutions = Math.max(1, params.targetSolutions ?? 1);
+  const requiredSubNonces = targetCompositeSolutions * SUBPROOF_COUNT;
   const chunkSize = Math.max(8, params.chunkSize ?? 32);
 
   const normalizedMiner = normalizeAddress20(params.minerAddress);
@@ -185,6 +196,7 @@ export async function mineQuantumProof(params: MineJobParams): Promise<MineResul
     const rawBest = Atomics.load(sharedView, 5);
     const bestPeakPpm = Number(rawBest >> 32n) / 10;
     const bestQnonceU32 = Number(rawBest & 0xffff_ffffn);
+    const subProofsFound = Math.min(requiredSubNonces, Number(Atomics.load(sharedView, 1)));
     const elapsedNow = Math.max(1e-3, (performance.now() - t0) / 1000);
 
     params.onProgress({
@@ -196,13 +208,15 @@ export async function mineQuantumProof(params: MineJobParams): Promise<MineResul
       bestQnonce: formatUint32Qnonce(bestQnonceU32),
       bestPeakPpm,
       targetPpm: params.targetPpm,
+      subProofsFound,
+      subProofsTarget: requiredSubNonces,
     });
   };
 
   if (params.onProgress) {
     const intervalMs = Math.max(40, Math.trunc(params.progressIntervalMs ?? 120));
     progressTimer = setInterval(() => {
-      if (Atomics.load(sharedView, 1) === 0n && Atomics.load(sharedView, 2) === 0n) {
+      if (Atomics.load(sharedView, 2) === 0n) {
         emitProgressIfReady();
       }
     }, intervalMs);
@@ -221,7 +235,7 @@ export async function mineQuantumProof(params: MineJobParams): Promise<MineResul
         targetPpm: params.targetPpm,
         startNonce,
         maxNonces,
-        targetSolutions,
+        targetSolutions: requiredSubNonces,
         chunkSize,
         sharedState: sharedBuf,
       })
@@ -245,14 +259,29 @@ export async function mineQuantumProof(params: MineJobParams): Promise<MineResul
       }
     }
 
-    // Sort deterministically by qnonceU32 ascending and deduplicate
-    rawFound.sort((a, b) => a.qnonceU32 - b.qnonceU32);
-    const verifiedSolutions: MinedSolution[] = [];
-    const seenQnonce = new Set<string>();
+    // Sort deterministically by unsigned qnonceU32 ascending and deduplicate
+    rawFound.sort((a, b) => (a.qnonceU32 < b.qnonceU32 ? -1 : a.qnonceU32 > b.qnonceU32 ? 1 : 0));
+
+    interface VerifiedSubItem {
+      qnonce: string;
+      qnonceU32: number;
+      seedHex: string;
+      detectors: number[];
+      bestDetector: number;
+      bestAmplitude: [number, number, number, number];
+      bestXStr: string;
+      bestYStr: string;
+      bestX: bigint;
+      bestY: bigint;
+      approxPeakPpm: number;
+    }
+
+    const verifiedSubs: VerifiedSubItem[] = [];
+    const seenU32 = new Set<number>();
 
     for (const candidate of rawFound) {
-      if (seenQnonce.has(candidate.qnonce)) continue;
-      seenQnonce.add(candidate.qnonce);
+      if (seenU32.has(candidate.qnonceU32)) continue;
+      seenU32.add(candidate.qnonceU32);
 
       // Main-thread independent re-verification (guards against worker memory/CPU bit flips)
       const verifiedSeed = deriveSeed({ ...baseCtx, qnonce: candidate.qnonce });
@@ -260,27 +289,79 @@ export async function mineQuantumProof(params: MineJobParams): Promise<MineResul
       if (!check.passed || verifiedSeed.toString("hex") !== candidate.seedHex) {
         throw new Error(`Worker proof failed main-thread re-verification: qnonce=${candidate.qnonce}`);
       }
+      const bestX = BigInt(check.bestX);
+      const bestY = BigInt(check.bestY);
+      verifiedSubs.push({
+        qnonce: candidate.qnonce,
+        qnonceU32: candidate.qnonceU32,
+        seedHex: candidate.seedHex,
+        detectors: check.detectors,
+        bestDetector: check.bestDetector,
+        bestAmplitude: check.bestAmplitude,
+        bestXStr: check.bestX,
+        bestYStr: check.bestY,
+        bestX,
+        bestY,
+        approxPeakPpm: Number(approximatePeakPpm(bestX, bestY).toFixed(3)),
+      });
+
+      if (verifiedSubs.length >= requiredSubNonces) break;
+    }
+
+    const verifiedSolutions: MinedSolution[] = [];
+    for (
+      let groupIdx = 0;
+      groupIdx + SUBPROOF_COUNT <= verifiedSubs.length &&
+      verifiedSolutions.length < targetCompositeSolutions;
+      groupIdx += SUBPROOF_COUNT
+    ) {
+      const s0 = verifiedSubs[groupIdx]!;
+      const s1 = verifiedSubs[groupIdx + 1]!;
+      const s2 = verifiedSubs[groupIdx + 2]!;
+      const s3 = verifiedSubs[groupIdx + 3]!;
+      const tuple = [s0, s1, s2, s3] as const;
+
+      const compositeQnonce = formatCompositeQnonce([
+        s0.qnonceU32,
+        s1.qnonceU32,
+        s2.qnonceU32,
+        s3.qnonceU32,
+      ]);
+
+      // Bottleneck sub-proof (exact integer minimum across the 4 sub-proofs)
+      let bottleneck: VerifiedSubItem = s0;
+      for (let k = 1; k < SUBPROOF_COUNT; k++) {
+        const cur = tuple[k]!;
+        if (!compareLsqrt2GeR(cur.bestY - bottleneck.bestY, bottleneck.bestX - cur.bestX)) {
+          bottleneck = cur;
+        }
+      }
 
       const encoded = encodeMintCalldata({
         tick: params.tick,
         amt: params.amt,
         anchor: params.anchor,
-        qnonce: candidate.qnonce,
+        qnonce: compositeQnonce,
       });
 
-      const bestX = BigInt(check.bestX);
-      const bestY = BigInt(check.bestY);
-
       verifiedSolutions.push({
-        qnonce: candidate.qnonce,
-        qnonceUint32: candidate.qnonceU32,
-        seedHex: candidate.seedHex,
-        detectors: check.detectors,
-        bestDetector: check.bestDetector,
-        bestAmplitude: check.bestAmplitude,
-        bestX: check.bestX,
-        bestY: check.bestY,
-        approxPeakPpm: Number(approximatePeakPpm(bestX, bestY).toFixed(3)),
+        qnonce: compositeQnonce,
+        qnonceUint32: bottleneck.qnonceU32,
+        subNonces: [s0.qnonce, s1.qnonce, s2.qnonce, s3.qnonce],
+        subNonceUint32s: [s0.qnonceU32, s1.qnonceU32, s2.qnonceU32, s3.qnonceU32],
+        subPeaksPpm: [
+          s0.approxPeakPpm,
+          s1.approxPeakPpm,
+          s2.approxPeakPpm,
+          s3.approxPeakPpm,
+        ],
+        seedHex: bottleneck.seedHex,
+        detectors: bottleneck.detectors,
+        bestDetector: bottleneck.bestDetector,
+        bestAmplitude: bottleneck.bestAmplitude,
+        bestX: bottleneck.bestXStr,
+        bestY: bottleneck.bestYStr,
+        approxPeakPpm: bottleneck.approxPeakPpm,
         calldataAscii: encoded.ascii,
         calldataHex: encoded.hex,
         gas: encoded.gas,
@@ -292,8 +373,6 @@ export async function mineQuantumProof(params: MineJobParams): Promise<MineResul
           data: encoded.hex,
         },
       });
-
-      if (verifiedSolutions.length >= targetSolutions) break;
     }
 
     return {

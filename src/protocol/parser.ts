@@ -16,6 +16,7 @@ import {
   MIN_DRIFT,
   MIN_PPM,
   STANDARD_TOKEN_GAS,
+  SUBPROOF_COUNT,
   TX_BASE_GAS,
   type GasEstimate,
   type ParseResult,
@@ -25,13 +26,69 @@ const HEX_RE = /^[0-9a-fA-F]*$/;
 const ADDRESS_HEX_RE = /^0x[0-9a-fA-F]{40}$/;
 const HASH32_HEX_RE = /^0x[0-9a-fA-F]{64}$/;
 const TICK_RE = /^[A-Z0-9]{4,8}$/;
-const QNONCE_RE = /^[0-9a-f]{8}$/;
+const QNONCE_SUB_RE = /^[0-9a-f]{8}$/;
+const QNONCE_COMPOSITE_RE = /^[0-9a-f]{32}$/;
 
 const DEPLOY_RE =
   /^\{"p":"eqc-20","op":"deploy","tick":"([A-Z0-9]{4,8})","max":"([1-9][0-9]{0,38})","lim":"([1-9][0-9]{0,38})","ppm":([1-9][0-9]{0,5}),"drift":([1-9][0-9]{0,2}),"delay":([1-9][0-9]{0,2})\}$/;
 
 const MINT_RE =
-  /^\{"p":"eqc-20","op":"mint","tick":"([A-Z0-9]{4,8})","amt":"([1-9][0-9]{0,38})","anchor":(0|[1-9][0-9]{0,19}),"qnonce":"([0-9a-f]{8})"\}$/;
+  /^\{"p":"eqc-20","op":"mint","tick":"([A-Z0-9]{4,8})","amt":"([1-9][0-9]{0,38})","anchor":(0|[1-9][0-9]{0,19}),"qnonce":"([0-9a-f]{32})"\}$/;
+
+/**
+ * Parses a canonical 32-hex-char composite qnonce into 4 strictly ascending uint32 values
+ * (0 <= n0 < n1 < n2 < n3 <= 0xffffffff). Returns null if malformed, unsorted, or containing duplicates.
+ */
+export function parseCompositeQnonce(qnonce: string): [number, number, number, number] | null {
+  if (!QNONCE_COMPOSITE_RE.test(qnonce)) {
+    return null;
+  }
+  const n0 = parseInt(qnonce.slice(0, 8), 16) >>> 0;
+  const n1 = parseInt(qnonce.slice(8, 16), 16) >>> 0;
+  const n2 = parseInt(qnonce.slice(16, 24), 16) >>> 0;
+  const n3 = parseInt(qnonce.slice(24, 32), 16) >>> 0;
+  if (!(n0 < n1 && n1 < n2 && n2 < n3)) {
+    return null;
+  }
+  return [n0, n1, n2, n3];
+}
+
+/**
+ * Formats 4 strictly ascending uint32 sub-nonces into the canonical 32-hex-char composite qnonce.
+ */
+export function formatCompositeQnonce(subNonces: readonly number[]): string {
+  if (subNonces.length !== SUBPROOF_COUNT) {
+    throw new Error(`Composite qnonce requires exactly ${SUBPROOF_COUNT} sub-nonces, got ${subNonces.length}`);
+  }
+  const u0 = subNonces[0]! >>> 0;
+  const u1 = subNonces[1]! >>> 0;
+  const u2 = subNonces[2]! >>> 0;
+  const u3 = subNonces[3]! >>> 0;
+  if (!(u0 < u1 && u1 < u2 && u2 < u3)) {
+    throw new Error(`Composite qnonce sub-nonces must be strictly ascending: [${u0}, ${u1}, ${u2}, ${u3}]`);
+  }
+  return (
+    formatUint32Qnonce(u0) +
+    formatUint32Qnonce(u1) +
+    formatUint32Qnonce(u2) +
+    formatUint32Qnonce(u3)
+  );
+}
+
+/**
+ * Splits a valid 32-hex composite qnonce into its 4 8-hex sub-nonce strings.
+ */
+export function splitCompositeQnonceHex(qnonce: string): [string, string, string, string] {
+  if (!parseCompositeQnonce(qnonce)) {
+    throw new Error(`Invalid canonical 32-hex composite qnonce: ${qnonce}`);
+  }
+  return [
+    qnonce.slice(0, 8),
+    qnonce.slice(8, 16),
+    qnonce.slice(16, 24),
+    qnonce.slice(24, 32),
+  ];
+}
 
 const TRANSFER_RE =
   /^\{"p":"eqc-20","op":"transfer","tick":"([A-Z0-9]{4,8})","amt":"([1-9][0-9]{0,38})"\}$/;
@@ -132,7 +189,7 @@ export function parseCanonicalCalldata(input: string | Uint8Array): ParseResult 
     const anchorVal = BigInt(m[3]!);
     const qnonce = m[4]!;
 
-    if (amtVal < 1n || amtVal > MAX_U128 || anchorVal > MAX_U64) {
+    if (amtVal < 1n || amtVal > MAX_U128 || anchorVal > MAX_U64 || !parseCompositeQnonce(qnonce)) {
       return { ok: false, code: "ERR_RANGE" };
     }
     return {
@@ -240,13 +297,19 @@ export function encodeMintCalldata(params: {
   if (!TICK_RE.test(params.tick)) {
     throw new Error(`Invalid tick: ${params.tick}`);
   }
-  if (!QNONCE_RE.test(params.qnonce)) {
-    throw new Error(`Invalid 8-hex lowercase qnonce: ${params.qnonce}`);
+  if (!parseCompositeQnonce(params.qnonce)) {
+    throw new Error(
+      `Invalid 32-hex strictly-ascending 4-part composite qnonce: ${params.qnonce}`
+    );
   }
   const amtStr = toCanonicalPosIntStr(params.amt, "amt");
   const anchorStr = toCanonicalU64Str(params.anchor, "anchor");
   const ascii = `data:,{"p":"eqc-20","op":"mint","tick":"${params.tick}","amt":"${amtStr}","anchor":${anchorStr},"qnonce":"${params.qnonce}"}`;
   return finalizeEncoded(ascii);
+}
+
+export function isValidSingleSubQnonce(subQnonce: string): boolean {
+  return QNONCE_SUB_RE.test(subQnonce);
 }
 
 export function encodeTransferCalldata(params: {

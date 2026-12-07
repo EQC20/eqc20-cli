@@ -3,11 +3,14 @@
 import { availableParallelism } from "node:os";
 import { MAX_U64, ZERO_ADDRESS, type ParseSuccess } from "../protocol/constants.ts";
 import {
+  formatUint32Qnonce,
   hasCandidateEnvelope,
   normalizeAddress20,
   normalizeHash32,
   parseCanonicalCalldata,
+  parseCompositeQnonce,
 } from "../protocol/parser.ts";
+import { computeEffectivePpm } from "../protocol/quantum.ts";
 import { deriveSeed } from "../protocol/seed.ts";
 import { QuantumWorkerPool } from "../worker/pool.ts";
 import type { VerifyBatchItemOutput, VerifyBatchTaskItem } from "../worker/quantum-worker.ts";
@@ -631,21 +634,40 @@ export class Eqc20Indexer {
         continue;
       }
 
-      const seed = deriveSeed({
-        chainId: this.store.chainId,
-        deployTxHash: tok.deployTxHash,
-        deployBlockHash: tok.deployBlockHash,
-        minerAddress: item.normFrom,
-        anchorBlockHash: anchorHdr.hash,
-        txNonce: item.txNonce,
-        qnonce: item.parsed.qnonce,
-      });
+      const subNonces = parseCompositeQnonce(item.parsed.qnonce);
+      if (!subNonces) {
+        metrics.stage2Rejected++;
+        settlementsByIndex.set(txIdx, {
+          blockNumber: blockNum,
+          transactionIndex: txIdx,
+          txHash: item.normHash,
+          op: "mint",
+          tick: item.parsed.tick,
+          applied: false,
+          stage: "STAGE2_LEXICAL",
+          outcome: "REJECT_PARSE_ERR_RANGE",
+        });
+        continue;
+      }
+
+      const effectivePpm = computeEffectivePpm(tok.ppm, tok.minted, tok.max);
+      const seeds = subNonces.map((subU32) =>
+        deriveSeed({
+          chainId: this.store.chainId,
+          deployTxHash: tok.deployTxHash,
+          deployBlockHash: tok.deployBlockHash,
+          minerAddress: item.normFrom,
+          anchorBlockHash: anchorHdr.hash,
+          txNonce: item.txNonce,
+          qnonce: formatUint32Qnonce(subU32),
+        })
+      );
 
       stage3PassedSet.add(txIdx);
       parallelTasks.push({
         id: txIdx,
-        seed,
-        ppm: tok.ppm,
+        seeds,
+        ppm: effectivePpm,
       });
     }
 

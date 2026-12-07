@@ -1,4 +1,4 @@
-# EQC-20 V1.1 Formal Protocol Specification & Audit Closure Matrix
+# EQC-20 V1.2 Formal Protocol Specification & Audit Closure Matrix
 
 ---
 
@@ -11,13 +11,13 @@
 | **EQC-03** | **P1** | Pre-mining on block `b-1` or offline pre-signed deploy transactions allowed pre-launch grinding | Enforced mandatory launch cooldown $\text{anchor} \ge B_{\text{deploy}} + \text{delay}$ ($\text{delay} \ge 5$) and bound binary `Seed` to both `deployTxHash` and post-inclusion `deployBlockHash` | Sections 2.2 & 2.5 |
 | **EQC-04** | **P0** | String concatenation ambiguity, modulo bias, duplicate JSON keys, and Unicode escapes caused parser divergence | Adopted **148-byte fixed binary `Seed`**, rejection-sampled Fisher-Yates CNOT shuffling, and whitespace-free, backslash-free (`0x5C` forbidden) fixed-key-order canonical ASCII JSON (`J01`-`J09`) | Sections 2.1 & 2.2 + `J01`-`J09` self-tests |
 | **EQC-05** | **P0** | Reverted EIP-7702 transactions, duplicate ticker deploys, supply exhaustion clamping, transfers, and L1 reorgs lacked formal rules | Required top-level transactions with `receipt.status == 1`; formalized deterministic `deploy` / `mint` / `transfer` state machine, `CLAMP_REMAINING` final-lot rule, and reverse `UndoLog` reorg rollback | Section 2.5 |
-| **EQC-06** | **P1** | 97-byte canonical Mint JSON settles at 24,880 gas under EIP-7623 rather than legacy 22,552 gas | Updated gas accounting table to exact EIP-7623 calldata floor formula $21000 + 40B$ (**24,880 gas** for standard 97-byte Mint) | Section 2.1.3 |
+| **EQC-06** | **P1** | Canonical Mint JSON settles under EIP-7623 calldata floor rather than legacy 16-gas/byte formula | Updated gas accounting table to exact EIP-7623 calldata floor formula $21000 + 40B$ (**25,840 gas** for standard 121-byte 4-part Mint) | Section 2.1.3 |
 | **EQC-07** | **P1** | Invalid payloads could trigger expensive quantum evaluations without cheap pre-filtering | Prohibited mempool quantum simulation; specified a 5-stage short-circuit indexer pipeline with hardcoded `qubits = 14, stages = 3` protocol constants | Section 2.5.4 |
 | **EQC-08** | **P2** | Imprecise terminology ("quantum coherence" / "100% MEV immunity") | Renamed metric to **Target Basis Peak Probability** and scoped security guarantee precisely to **sender-bound proof non-copyability (`tx.from` binding)** | Section 2.6 |
 
 ---
 
-## 2. EQC-20 V1.1 Formal Specification
+## 2. EQC-20 V1.2 Formal Specification
 
 ### 2.1 On-Chain Calldata Envelope & Strict Canonical ASCII JSON
 
@@ -45,7 +45,7 @@
      ```
      - `AMT`: `[1-9][0-9]{0,38}` satisfying $1 \le \text{AMT} \le 2^{128}-1$ (and $\text{AMT} \le \text{token.lim}$ at Stage 3).
      - `ANCHOR`: unquoted integer `0|[1-9][0-9]{0,19}` satisfying $0 \le \text{ANCHOR} \le 2^{64}-1$.
-     - `QNONCE`: 8 lowercase hex characters `[0-9a-f]{8}` (`uint32` big-endian).
+     - `QNONCE`: 32 lowercase hex characters `[0-9a-f]{32}` encoding 4 strictly ascending `uint32` big-endian sub-nonces $0 \le n_0 < n_1 < n_2 < n_3 \le 2^{32}-1$ (`J08`, `J10`, `J11`).
 
    - **Transfer:**
      ```text
@@ -57,8 +57,8 @@
 
    | Operation | Typical Bytes ($B$) | Standard Execution Gas ($21000+16B$) | EIP-7623 Settled Gas ($21000+40B$) | Notes |
    | --- | --- | --- | --- | --- |
-   | **Deploy** | 109 Bytes | 22,744 Gas | **25,360 Gas** | One-time genesis deployment |
-   | **Mint** | 97 Bytes | 22,552 Gas | **24,880 Gas** | $\pm 40\text{ Gas}$ per digit difference in `tick`/`amt` |
+   | **Deploy** | 112 Bytes | 22,792 Gas | **25,480 Gas** | One-time genesis deployment |
+   | **Mint** | 121 Bytes | 22,936 Gas | **25,840 Gas** | 4-part composite proof ($\pm 40\text{ Gas}$ per digit difference) |
    | **Transfer** | 63 Bytes | 22,008 Gas | **23,520 Gas** | ~40%-50% of typical ERC-20 `transfer()` gas |
 
 ---
@@ -69,14 +69,14 @@ The 32-byte `Seed` is computed via a single `SHA-256` digest over a fixed **148-
 
 | Byte Offset | Length | Field | Binary Encoding | Security Role |
 | --- | --- | --- | --- | --- |
-| `0..12` | 12 B | `domainTag` | ASCII `eqc-20:v1.1\x00` | Protocol and version domain separation |
+| `0..12` | 12 B | `domainTag` | ASCII `eqc-20:v1.2\x00` | Protocol and version domain separation |
 | `12..20` | 8 B | `chainId` | `uint64` big-endian | Cross-chain replay protection |
 | `20..52` | 32 B | `deployTxHash` | Raw 32-byte hash of the winning `deploy` tx | Commits to all frozen token parameters |
 | `52..84` | 32 B | `deployBlockHash` | Raw 32-byte block hash containing `deployTxHash` | **Prevents pre-deployment offline grinding (EQC-03)** |
 | `84..104` | 20 B | `minerAddress` | Raw 20-byte `tx.from` address | Binds proof to solver; prevents mempool calldata copying |
 | `104..136` | 32 B | `anchorBlockHash` | Canonical 32-byte block hash at height `anchor` | Enforces bounded live L1 time window |
 | `136..144` | 8 B | `txNonce` | `tx.nonce` encoded as `uint64` big-endian | Distinct puzzle per sequential tx in the same anchor window |
-| `144..148` | 4 B | `qnonce` | 4 raw bytes decoded from `qnonce` (`uint32` BE) | Miner search space (bytes `0..144` pre-hashed once per round) |
+| `144..148` | 4 B | `subQnonce` | 4 raw bytes of sub-nonce $n_k$ (`uint32` BE, $k \in \{0..3\}$) | Evaluated across all 4 strictly ascending sub-nonces (bytes `0..144` pre-hashed once) |
 
 **Deterministic Byte Stream `ByteStream(Seed)`:**
 Maintains counter $\text{ctr} \in \{0, 1, 2, \dots\}$ (`uint32` big-endian). Whenever the current 32-byte block is exhausted, computes $\text{Block}_{\text{ctr}} = \text{SHA256}(\text{Seed} \parallel \text{u32\_be}(\text{ctr}))$, increments $\text{ctr}$, and yields bytes `0..31` sequentially via `nextByte()`.
@@ -93,8 +93,11 @@ With $N = 14$ qubits ($D = 2^{14} = 16,384$ basis states, qubit $q \in [0, 13]$ 
    - **Step A (14 odd non-Clifford phase gates):** For $q = 0 \to 13$, draw `u = nextByte() & 0x03`, set odd exponent $e = 2u + 1 \in \{1, 3, 5, 7\}$, and multiply basis amplitudes where `(idx & (1 << q)) != 0` by $\omega^e$.
    - **Step B (7 disjoint full-register `CNOT` pairs):** Initialize `perm = [0..13]`, run rejection-sampled Fisher-Yates for $i = 13 \to 1$, and apply `applyCNOT(perm[2m], perm[2m + 1])` for $m = 0 \to 6$.
    - **Step C (Full Walsh-Hadamard layer $H^{\otimes 14}$):** For $q = 0 \to 13$, apply $(z_{i_0}, z_{i_1}) \mapsto (z_{i_0} + z_{i_1}, z_{i_0} - z_{i_1})$.
-3. **32-Detector Sampling & Peak Threshold:**
-   Repeatedly draw `hi = nextByte()`, `lo = nextByte()`, compute $\text{idx} = ((\text{hi} \ll 8) \mid \text{lo}) \mathbin{\&} \text{0x3FFF}$, and collect $M = 32$ distinct basis indices. A proof passes iff at least one sampled detector satisfies $P(\text{idx}) \ge \text{ppm} / 10^6$.
+3. **32-Detector Sampling, 4-Part Composite Proof & Smooth Supply-Curve Threshold:**
+   Repeatedly draw `hi = nextByte()`, `lo = nextByte()`, compute $\text{idx} = ((\text{hi} \ll 8) \mid \text{lo}) \mathbin{\&} \text{0x3FFF}$, and collect $M = 32$ distinct basis indices.
+   Given pre-block minted supply $m = \min(\text{minted}, \text{max})$ and genesis base threshold $\theta_0 = \text{ppm}$, the effective block consensus threshold $\theta_{\text{eff}}$ follows the exact integer convex supply curve:
+   $$\Delta_{\max} = \left\lfloor \frac{4600 \cdot \theta_0}{10000} \right\rfloor, \qquad \theta_{\text{eff}}(m) = \min\!\left(999999,\ \theta_0 + \left\lfloor \frac{\Delta_{\max} \cdot (m \cdot \text{max} + m^2)}{2 \cdot \text{max}^2} \right\rfloor\right)$$
+   A Mint transaction passes Stage 4 iff **all four** strictly ascending sub-nonces $n_0 < n_1 < n_2 < n_3$ independently yield at least one sampled detector satisfying $P(\text{idx}) \ge \theta_{\text{eff}} / 10^6$ (Erlang-4 composite work).
 
 ---
 

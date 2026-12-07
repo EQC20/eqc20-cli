@@ -20,12 +20,24 @@ import {
   type MineProgressSample,
 } from "./miner/miner.ts";
 import {
+  DEFAULT_GENESIS_PPM,
+  SUBPROOF_COUNT,
+} from "./protocol/constants.ts";
+import {
   encodeDeployCalldata,
   encodeTransferCalldata,
+  formatUint32Qnonce,
   normalizeAddress20,
   parseCanonicalCalldata,
+  parseCompositeQnonce,
 } from "./protocol/parser.ts";
-import { approximatePeakPpm, evaluateQuantumScore } from "./protocol/quantum.ts";
+import {
+  approximatePeakPpm,
+  computeEffectivePpm,
+  computeMaxCurvePpm,
+  evaluateCompositeQuantumProof,
+  evaluateQuantumScore,
+} from "./protocol/quantum.ts";
 import { deriveSeed } from "./protocol/seed.ts";
 import { buildCanonicalVectors } from "./vectors.ts";
 import { QuantumWorkerPool } from "./worker/pool.ts";
@@ -114,7 +126,7 @@ export function validateCliPrivateKey(rawKey: string | undefined): string {
       "     npm run wallet:new",
       "2. Paste the generated Private Key into `.env`:",
       "     EQC20_PRIVATE_KEY=0x<your_64_hex_private_key>",
-      "3. Fund the generated wallet address with a small amount of Mainnet ETH for gas (~24,880 gas per mint; 0.003 - 0.01 ETH is plenty)",
+      "3. Fund the generated wallet address with a small amount of Mainnet ETH for gas (~25,840 gas per mint; 0.003 - 0.01 ETH is plenty)",
       "4. Verify your balance and start mining:",
       "     npm run balance",
       "     npm run mine",
@@ -224,7 +236,8 @@ function formatRollingTryLine(p: MineProgressSample): string {
   const peakStr = p.samplePeakPpm.toFixed(1).padStart(8);
   const bestStr = p.bestPeakPpm.toFixed(1).padStart(8);
   const rateStr = Math.round(p.evalPerSec).toLocaleString();
-  return `  [TRY #${triesStr}] qnonce=0x${p.sampleQnonce} | peak=${peakStr} / ${p.targetPpm.toLocaleString()} ppm (MISS) | best=${bestStr} ppm | ${rateStr}/s`;
+  const subTag = `${p.subProofsFound}/${p.subProofsTarget}`;
+  return `  [TRY #${triesStr} | ${subTag}] sub=0x${p.sampleQnonce} | peak=${peakStr} / ${p.targetPpm.toLocaleString()} ppm | best=${bestStr} ppm | ${rateStr}/s`;
 }
 
 async function estimateEip1559Fees(
@@ -469,24 +482,32 @@ export async function runLiveRpcMiner(opts: LiveCliMineOptions): Promise<{
   const targetRounds = opts.loop ? Number.POSITIVE_INFINITY : Math.max(1, opts.count ?? 1);
 
   log(`================================================================`);
-  log(` EQC-20 V1.1 CLI Miner · $${meta.tick} (chainId=${chainId})`);
+  log(` EQC-20 V1.2 CLI Miner · $${meta.tick} (chainId=${chainId})`);
   log(` Miner Wallet : ${minerChecksum}${canBroadcast ? " [LIVE AUTO-BROADCAST]" : " [DRY-RUN / NO BROADCAST]"}`);
-  log(` CPU Threads  : ${pool.size} worker threads | Target θ=${meta.ppm} ppm | Drift=${meta.drift} blk`);
+  log(
+    ` CPU Threads  : ${pool.size} worker threads | Curve θ=${meta.ppm}..${computeMaxCurvePpm(meta.ppm)} ppm (${SUBPROOF_COUNT}-part proof) | Drift=${meta.drift} blk`
+  );
   log(` Deploy Anchor: Block #${meta.deployBlockNumber} (${meta.deployTxHash.slice(0, 18)}...)`);
   log(`================================================================`);
 
   try {
     let completed = 0;
+    let lastKnownMinted = 0n;
+    const indexerBaseUrl = (opts.serverUrl ?? "").replace(/\/+$/, "");
     while (completed < targetRounds && !opts.signal?.aborted) {
-      // Optional sold-out check if an EQC-20 indexer server URL is configured
-      if (opts.serverUrl) {
+      // Query live minted supply & sold-out status from EQC-20 indexer server so targetPpm follows the live curve
+      if (indexerBaseUrl) {
         try {
-          const base = opts.serverUrl.replace(/\/+$/, "");
-          const r = await fetch(`${base}/api/tokens/${encodeURIComponent(meta.tick)}`, {
+          const r = await fetch(`${indexerBaseUrl}/api/tokens/${encodeURIComponent(meta.tick)}`, {
             signal: AbortSignal.timeout(4000),
           });
           if (r.ok) {
-            const d = (await r.json()) as { token?: { exhausted?: boolean; remaining?: string } };
+            const d = (await r.json()) as {
+              token?: { exhausted?: boolean; remaining?: string; minted?: string };
+            };
+            if (d.token?.minted && /^\d+$/.test(d.token.minted)) {
+              lastKnownMinted = BigInt(d.token.minted);
+            }
             if (d.token?.exhausted || d.token?.remaining === "0") {
               log(`[STOP] $${meta.tick} supply is 100% minted out! Exiting cleanly.`);
               break;
@@ -496,6 +517,14 @@ export async function runLiveRpcMiner(opts: LiveCliMineOptions): Promise<{
           /* indexer check is optional */
         }
       }
+
+      const consensusEffectivePpm = computeEffectivePpm(meta.ppm, lastKnownMinted, meta.max);
+      const curveCeilingPpm = computeMaxCurvePpm(meta.ppm);
+      const remainingSupply = meta.max > lastKnownMinted ? meta.max - lastKnownMinted : 0n;
+      const targetMinePpm =
+        remainingSupply > meta.lim * 20n
+          ? Math.min(curveCeilingPpm, consensusEffectivePpm + 16)
+          : consensusEffectivePpm;
 
       // 1. Fetch live chain tip, pending nonce & ETH balance
       const [latestBlk, pendingNonceHex, ethBalHex] = (await Promise.all([
@@ -518,7 +547,7 @@ export async function runLiveRpcMiner(opts: LiveCliMineOptions): Promise<{
         throw new CliSetupError("Insufficient ETH for Gas (0 ETH Balance)", [
           `Miner Wallet Address: ${minerChecksum}`,
           "Your mining wallet currently holds 0 ETH on Mainnet and cannot broadcast mined proofs.",
-          "1. Transfer a small amount of Ethereum Mainnet ETH to the address above (~24,880 gas per mint; 0.003 - 0.01 ETH covers many mints);",
+          "1. Transfer a small amount of Ethereum Mainnet ETH to the address above (~25,840 gas per mint; 0.003 - 0.01 ETH covers many mints);",
           "2. Run `npm run balance` to confirm arrival and estimated mint capacity, then run `npm run mine`;",
           "3. To test mining against live blocks without broadcasting or spending ETH, pass `--dry-run`:",
           "     npm run mine -- --dry-run",
@@ -536,7 +565,7 @@ export async function runLiveRpcMiner(opts: LiveCliMineOptions): Promise<{
       }
 
       log(
-        `\n[Round ${completed + 1}] Mining ${requestedAmt} $${meta.tick} | anchor=#${tipNum} (${tipHash.slice(0, 14)}…) | nonce=${txNonce} | bal=${formatEth(ethBalWei)} ETH`
+        `\n[Round ${completed + 1}] Mining ${requestedAmt} $${meta.tick} | θ=${consensusEffectivePpm.toLocaleString()} ppm | anchor=#${tipNum} (${tipHash.slice(0, 14)}…) | nonce=${txNonce} | bal=${formatEth(ethBalWei)} ETH`
       );
 
       const mineRes = await mineQuantumProof({
@@ -549,9 +578,9 @@ export async function runLiveRpcMiner(opts: LiveCliMineOptions): Promise<{
         tick: meta.tick,
         amt: requestedAmt,
         anchor: tipNum,
-        targetPpm: meta.ppm,
+        targetPpm: targetMinePpm,
         startNonce: randomBytes(4).readUInt32BE(0),
-        maxNonces: 2_500_000,
+        maxNonces: 4_500_000,
         pool,
         signal: opts.signal,
         onProgress: (sample) => log(formatRollingTryLine(sample)),
@@ -569,7 +598,7 @@ export async function runLiveRpcMiner(opts: LiveCliMineOptions): Promise<{
       const win = mineRes.solutions[0];
       lastProofCalldataHex = win.calldataHex;
       log(
-        `[HIT!] qnonce=0x${win.qnonce} | peak=${win.approxPeakPpm} ppm | ${mineRes.totalEvaluated.toLocaleString()} tries in ${mineRes.elapsedSec}s (${mineRes.evalPerSec.toLocaleString()} eval/s)`
+        `[HIT! 4/4] qnonce=${win.qnonce} | minPeak=${win.approxPeakPpm} ppm | ${mineRes.totalEvaluated.toLocaleString()} tries in ${mineRes.elapsedSec}s (${mineRes.evalPerSec.toLocaleString()} eval/s)`
       );
 
       if (!canBroadcast) {
@@ -744,7 +773,7 @@ export async function runCliBalance(opts: CliBalanceOptions) {
       confirmedNonce = BigInt(confHex);
       pendingNonce = BigInt(pendHex);
       baseFeeWei = latestBlk?.baseFeePerGas ? BigInt(latestBlk.baseFeePerGas) : GWEI;
-      const perMintCostWei = 24_880n * (baseFeeWei + 100_000_000n);
+      const perMintCostWei = 25_840n * (baseFeeWei + 100_000_000n);
       affordableMints = perMintCostWei > 0n ? ethBalanceWei / perMintCostWei : null;
     } catch (err) {
       log(`[WARN] Could not query L1 RPC (${err instanceof Error ? err.message : err})`);
@@ -1363,7 +1392,7 @@ async function main(): Promise<void> {
         tick: { type: "string", default: "QNTM" },
         max: { type: "string", default: "21000000" },
         lim: { type: "string", default: "1000" },
-        ppm: { type: "string", default: "38000" },
+        ppm: { type: "string", default: String(DEFAULT_GENESIS_PPM) },
         drift: { type: "string", default: "32" },
         delay: { type: "string", default: "5" },
         "rpc-url": { type: "string", default: process.env.EQC20_RPC_URL ?? "" },
@@ -1500,7 +1529,7 @@ async function main(): Promise<void> {
   if (cmd === "selftest") {
     const out = buildCanonicalVectors();
     console.log(
-      `EQC-20 V1.1 Production Self-Tests PASSED (Appendix C, Appendix D J01-J09, Galois Bounds, ${out.cases.length} Canonical Vectors).`
+      `EQC-20 V1.2 Production Self-Tests PASSED (Appendix C, Appendix D J01-J11, Curve Bounds, Galois Bounds, ${out.cases.length} Canonical Vectors).`
     );
     return;
   }
@@ -1515,7 +1544,7 @@ async function main(): Promise<void> {
       args: rest,
       options: {
         samples: { type: "string", default: "5000" },
-        ppm: { type: "string", default: "38000" },
+        ppm: { type: "string", default: String(DEFAULT_GENESIS_PPM) },
         threads: { type: "string" },
       },
     });
@@ -1535,7 +1564,7 @@ async function main(): Promise<void> {
         tick: { type: "string", default: "QNTM" },
         amt: { type: "string" },
         anchor: { type: "string" },
-        ppm: { type: "string", default: "38000" },
+        ppm: { type: "string", default: String(DEFAULT_GENESIS_PPM) },
         "chain-id": { type: "string", default: process.env.EQC20_CHAIN_ID ?? "1" },
         "rpc-url": { type: "string" },
         "private-key": { type: "string" },
@@ -1629,7 +1658,9 @@ async function main(): Promise<void> {
       args: rest,
       options: {
         data: { type: "string" },
-        ppm: { type: "string", default: "38000" },
+        ppm: { type: "string", default: String(DEFAULT_GENESIS_PPM) },
+        minted: { type: "string", default: "0" },
+        max: { type: "string", default: "21000000" },
         "chain-id": { type: "string", default: "1" },
         "deploy-tx": { type: "string" },
         "deploy-block": { type: "string" },
@@ -1659,32 +1690,58 @@ async function main(): Promise<void> {
       process.exitCode = 1;
       return;
     }
-    const seed = deriveSeed({
-      chainId: BigInt(values["chain-id"]),
-      deployTxHash: values["deploy-tx"],
-      deployBlockHash: values["deploy-block"],
-      minerAddress: values.miner,
-      anchorBlockHash: values["anchor-block"],
-      txNonce: BigInt(values["tx-nonce"]),
-      qnonce: parsed.qnonce,
+    const subNonces = parseCompositeQnonce(parsed.qnonce);
+    if (!subNonces) {
+      console.log(JSON.stringify({ valid: false, reason: "INVALID_COMPOSITE_QNONCE", parsed }, null, 2));
+      process.exitCode = 1;
+      return;
+    }
+    const effectivePpm = computeEffectivePpm(
+      Number(values.ppm),
+      BigInt(values.minted),
+      BigInt(values.max)
+    );
+    const seeds = subNonces.map((u32) =>
+      deriveSeed({
+        chainId: BigInt(values["chain-id"]),
+        deployTxHash: values["deploy-tx"]!,
+        deployBlockHash: values["deploy-block"]!,
+        minerAddress: values.miner!,
+        anchorBlockHash: values["anchor-block"]!,
+        txNonce: BigInt(values["tx-nonce"]),
+        qnonce: formatUint32Qnonce(u32),
+      })
+    );
+    const subEvaluations = seeds.map((seed, idx) => {
+      const ev = evaluateQuantumScore(seed, effectivePpm);
+      return {
+        subIndex: idx,
+        subQnonce: formatUint32Qnonce(subNonces[idx]!),
+        seedHex: seed.toString("hex"),
+        passed: ev.passed,
+        approxPeakPpm: Number(
+          approximatePeakPpm(BigInt(ev.bestX), BigInt(ev.bestY)).toFixed(3)
+        ),
+        bestDetector: ev.bestDetector,
+      };
     });
-    const evalRes = evaluateQuantumScore(seed, Number(values.ppm));
+    const compositeRes = evaluateCompositeQuantumProof(seeds, effectivePpm);
     console.log(
       JSON.stringify(
         {
-          valid: evalRes.passed,
+          valid: compositeRes.passed,
+          effectivePpm,
           parsed,
-          seedHex: seed.toString("hex"),
           approxPeakPpm: Number(
-            approximatePeakPpm(BigInt(evalRes.bestX), BigInt(evalRes.bestY)).toFixed(3)
+            approximatePeakPpm(compositeRes.bestX, compositeRes.bestY).toFixed(3)
           ),
-          evaluation: evalRes,
+          subEvaluations,
         },
         null,
         2
       )
     );
-    if (!evalRes.passed) process.exitCode = 1;
+    if (!compositeRes.passed) process.exitCode = 1;
     return;
   }
 
