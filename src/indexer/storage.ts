@@ -3,6 +3,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type {
+  MarketOrderRecord,
+  MarketOrderStatus,
   StateSnapshot,
   StoredBlockHeader,
   TokenRecord,
@@ -10,10 +12,25 @@ import type {
   UndoEntry,
 } from "./types.ts";
 
+export interface MarketActivityItem {
+  kind: "LIST" | "SALE" | "CANCEL";
+  orderId: string;
+  tick: string;
+  amt: bigint;
+  priceWei: bigint;
+  seller: string;
+  buyer?: string;
+  blockNumber: bigint;
+  transactionIndex: number;
+  txHash: string;
+  timestamp: number;
+}
+
 export interface BlockAtomicMutations {
   newTokens: TokenRecord[];
   updatedMinted: Array<{ tick: string; minted: bigint }>;
   updatedBalances: Array<{ tick: string; address: string; balance: bigint }>;
+  upsertedOrders?: MarketOrderRecord[];
   undoEntries: UndoEntry[];
   settlements: TxSettlementRecord[];
 }
@@ -24,7 +41,7 @@ interface RawSettlementRow {
   tx_hash: string;
   from_addr: string | null;
   to_addr: string | null;
-  op: "deploy" | "mint" | "transfer" | null;
+  op: "deploy" | "mint" | "transfer" | "list" | "unlist" | "buy" | null;
   tick: string | null;
   requested_amt: string | null;
   applied: number;
@@ -73,6 +90,7 @@ interface CommittedOverlay {
   origTokens: Map<string, TokenRecord | null>;
   origBalances: Map<string, Map<string, bigint | null>>;
   origBalanceTicks: Set<string>;
+  origOrders: Map<string, MarketOrderRecord | null>;
   rolledBackSettlements: TxSettlementRecord[];
 }
 
@@ -88,6 +106,7 @@ export class SqliteStateStore {
   private readonly tokens = new Map<string, TokenRecord>();
   private readonly balances = new Map<string, Map<string, bigint>>();
   private readonly sortedHoldersCache = new Map<string, Array<{ address: string; balance: bigint }>>();
+  private readonly marketOrders = new Map<string, MarketOrderRecord>();
   private tip: StoredBlockHeader | null = null;
   private totalSettlementsCount = 0;
   private appliedSettlementsCount = 0;
@@ -109,6 +128,8 @@ export class SqliteStateStore {
   private readonly stmtPruneUndo: StatementSync;
   private readonly stmtInsertSettlement: StatementSync;
   private readonly stmtRecentBlocks: StatementSync;
+  private readonly stmtUpsertMarketOrder: StatementSync;
+  private readonly stmtDeleteMarketOrder: StatementSync;
 
   constructor(options: {
     dbPath?: string;
@@ -197,6 +218,29 @@ export class SqliteStateStore {
         ON settlements (to_addr, block_number DESC, tx_index DESC);
       CREATE INDEX IF NOT EXISTS idx_settlements_tick
         ON settlements (tick, block_number DESC, tx_index DESC);
+
+      CREATE TABLE IF NOT EXISTS market_orders (
+        id TEXT PRIMARY KEY,
+        tick TEXT NOT NULL,
+        seller TEXT NOT NULL,
+        amt TEXT NOT NULL,
+        price_wei TEXT NOT NULL,
+        status TEXT NOT NULL,
+        listed_block INTEGER NOT NULL,
+        listed_tx_hash TEXT NOT NULL,
+        listed_tx_index INTEGER NOT NULL,
+        listed_timestamp INTEGER NOT NULL,
+        buyer TEXT,
+        closed_block INTEGER,
+        closed_tx_hash TEXT,
+        closed_tx_index INTEGER,
+        closed_timestamp INTEGER
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_market_orders_tick_status
+        ON market_orders (tick, status);
+      CREATE INDEX IF NOT EXISTS idx_market_orders_seller
+        ON market_orders (seller, status);
     `);
 
     this.stmtInsertBlock = this.db.prepare(
@@ -235,6 +279,21 @@ export class SqliteStateStore {
     this.stmtRecentBlocks = this.db.prepare(
       "SELECT number, hash, parent_hash, timestamp, tx_count, applied_count FROM blocks ORDER BY number DESC LIMIT ?"
     );
+    this.stmtUpsertMarketOrder = this.db.prepare(
+      `INSERT INTO market_orders (
+         id, tick, seller, amt, price_wei, status,
+         listed_block, listed_tx_hash, listed_tx_index, listed_timestamp,
+         buyer, closed_block, closed_tx_hash, closed_tx_index, closed_timestamp
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         status = excluded.status,
+         buyer = excluded.buyer,
+         closed_block = excluded.closed_block,
+         closed_tx_hash = excluded.closed_tx_hash,
+         closed_tx_index = excluded.closed_tx_index,
+         closed_timestamp = excluded.closed_timestamp`
+    );
+    this.stmtDeleteMarketOrder = this.db.prepare("DELETE FROM market_orders WHERE id = ?");
 
     this.verifyOrInitializeMeta();
     this.hydrateCacheFromSqlite();
@@ -263,6 +322,7 @@ export class SqliteStateStore {
     this.tokens.clear();
     this.balances.clear();
     this.sortedHoldersCache.clear();
+    this.marketOrders.clear();
     this.tip = null;
 
     const blockRows = this.db
@@ -346,6 +406,51 @@ export class SqliteStateStore {
       .get() as { total: number; applied: number };
     this.totalSettlementsCount = Number(totals.total);
     this.appliedSettlementsCount = Number(totals.applied);
+
+    const orderRows = this.db
+      .prepare(
+        `SELECT id, tick, seller, amt, price_wei, status,
+                listed_block, listed_tx_hash, listed_tx_index, listed_timestamp,
+                buyer, closed_block, closed_tx_hash, closed_tx_index, closed_timestamp
+         FROM market_orders`
+      )
+      .all() as Array<{
+      id: string;
+      tick: string;
+      seller: string;
+      amt: string;
+      price_wei: string;
+      status: MarketOrderStatus;
+      listed_block: number | bigint;
+      listed_tx_hash: string;
+      listed_tx_index: number;
+      listed_timestamp: number;
+      buyer: string | null;
+      closed_block: number | bigint | null;
+      closed_tx_hash: string | null;
+      closed_tx_index: number | null;
+      closed_timestamp: number | null;
+    }>;
+
+    for (const o of orderRows) {
+      this.marketOrders.set(o.id, {
+        id: o.id,
+        tick: o.tick,
+        seller: o.seller,
+        amt: BigInt(o.amt),
+        priceWei: BigInt(o.price_wei),
+        status: o.status,
+        listedBlock: BigInt(o.listed_block),
+        listedTxHash: o.listed_tx_hash,
+        listedTxIndex: Number(o.listed_tx_index),
+        listedTimestamp: Number(o.listed_timestamp),
+        buyer: o.buyer ?? undefined,
+        closedBlock: o.closed_block !== null ? BigInt(o.closed_block) : undefined,
+        closedTxHash: o.closed_tx_hash ?? undefined,
+        closedTxIndex: o.closed_tx_index !== null ? Number(o.closed_tx_index) : undefined,
+        closedTimestamp: o.closed_timestamp !== null ? Number(o.closed_timestamp) : undefined,
+      });
+    }
   }
 
   private setCachedBalance(tick: string, address: string, balance: bigint): void {
@@ -390,6 +495,7 @@ export class SqliteStateStore {
       origTokens: new Map(),
       origBalances: new Map(),
       origBalanceTicks: new Set(this.balances.keys()),
+      origOrders: new Map(),
       rolledBackSettlements: [],
     };
   }
@@ -429,6 +535,251 @@ export class SqliteStateStore {
     if (tickMap.has(addr)) return;
     const cur = this.balances.get(tick)?.get(addr);
     tickMap.set(addr, cur !== undefined ? cur : null);
+  }
+
+  private recordOrigOrder(id: string): void {
+    const ov = this.committedOverlay;
+    if (!ov || ov.origOrders.has(id)) return;
+    const cur = this.marketOrders.get(id);
+    ov.origOrders.set(id, cur ? { ...cur } : null);
+  }
+
+  getMarketOrder(id: string): MarketOrderRecord | undefined {
+    const key = id.toLowerCase();
+    if (this.useCommittedSnapshot()) {
+      const ov = this.committedOverlay!;
+      if (ov.origOrders.has(key)) {
+        const orig = ov.origOrders.get(key);
+        return orig ? { ...orig } : undefined;
+      }
+    }
+    const cur = this.marketOrders.get(key);
+    return cur ? { ...cur } : undefined;
+  }
+
+  private getEffectiveOrdersList(): MarketOrderRecord[] {
+    if (this.useCommittedSnapshot()) {
+      const ov = this.committedOverlay!;
+      const ids = new Set<string>([...this.marketOrders.keys(), ...ov.origOrders.keys()]);
+      const out: MarketOrderRecord[] = [];
+      for (const id of ids) {
+        const ord = this.getMarketOrder(id);
+        if (ord) out.push(ord);
+      }
+      return out;
+    }
+    return Array.from(this.marketOrders.values()).map((o) => ({ ...o }));
+  }
+
+  getLockedBalance(tick: string, address: string): bigint {
+    const t = tick.toUpperCase();
+    const addr = address.toLowerCase();
+    let locked = 0n;
+    for (const ord of this.getEffectiveOrdersList()) {
+      if (ord.tick === t && ord.status === "OPEN" && ord.seller === addr) {
+        locked += ord.amt;
+      }
+    }
+    return locked;
+  }
+
+  getMarketStats(tick: string, nowUnixSec?: number): {
+    activeListings: number;
+    totalListedAmt: bigint;
+    floorOrderPriceWei: bigint | null;
+    floorLotPriceWei: bigint | null;
+    totalTrades: number;
+    totalVolumeWei: bigint;
+    volume24hWei: bigint;
+    trades24h: number;
+  } {
+    const t = tick.toUpperCase();
+    const orders = this.getEffectiveOrdersList();
+    const tipHdr = this.getTip();
+    const refNow = nowUnixSec ?? Math.max(tipHdr?.timestamp ?? 0, Math.floor(Date.now() / 1000));
+    const cutoff24h = refNow - 86_400;
+    const cutoffBlock24h = tipHdr && tipHdr.number > 7200n ? tipHdr.number - 7200n : 0n;
+
+    let activeListings = 0;
+    let totalListedAmt = 0n;
+    let floorOrder: MarketOrderRecord | null = null;
+    let totalTrades = 0;
+    let totalVolumeWei = 0n;
+    let volume24hWei = 0n;
+    let trades24h = 0;
+
+    for (const o of orders) {
+      if (o.tick !== t) continue;
+      if (o.status === "OPEN") {
+        activeListings++;
+        totalListedAmt += o.amt;
+        if (!floorOrder) {
+          floorOrder = o;
+        } else {
+          const lhs = o.priceWei * floorOrder.amt;
+          const rhs = floorOrder.priceWei * o.amt;
+          if (
+            lhs < rhs ||
+            (lhs === rhs &&
+              (o.priceWei < floorOrder.priceWei ||
+                (o.priceWei === floorOrder.priceWei && o.listedBlock < floorOrder.listedBlock)))
+          ) {
+            floorOrder = o;
+          }
+        }
+      } else if (o.status === "FILLED") {
+        totalTrades++;
+        totalVolumeWei += o.priceWei;
+        const ts = o.closedTimestamp ?? 0;
+        const inLast24h =
+          ts > 0 ? ts >= cutoff24h : (o.closedBlock ?? 0n) >= cutoffBlock24h;
+        if (inLast24h) {
+          trades24h++;
+          volume24hWei += o.priceWei;
+        }
+      }
+    }
+
+    return {
+      activeListings,
+      totalListedAmt,
+      floorOrderPriceWei: floorOrder ? floorOrder.priceWei : null,
+      floorLotPriceWei: floorOrder ? (floorOrder.priceWei * 1000n) / floorOrder.amt : null,
+      totalTrades,
+      totalVolumeWei,
+      volume24hWei,
+      trades24h,
+    };
+  }
+
+  queryMarketOrders(opts?: {
+    tick?: string;
+    status?: MarketOrderStatus | "ALL";
+    seller?: string;
+    buyer?: string;
+    sort?: "price_asc" | "price_desc" | "recent" | "amt_desc";
+    offset?: number;
+    limit?: number;
+  }): { total: number; offset: number; limit: number; orders: MarketOrderRecord[] } {
+    const filterTick = opts?.tick ? opts.tick.toUpperCase() : null;
+    const filterStatus = opts?.status ?? "OPEN";
+    const filterSeller = opts?.seller ? opts.seller.toLowerCase() : null;
+    const filterBuyer = opts?.buyer ? opts.buyer.toLowerCase() : null;
+    const sortMode = opts?.sort ?? (filterStatus === "OPEN" ? "price_asc" : "recent");
+    const offset = Number.isFinite(opts?.offset) ? Math.max(0, Math.trunc(opts!.offset!)) : 0;
+    const limit = sanitizeQueryLimit(opts?.limit, 60, 200);
+
+    const matched = this.getEffectiveOrdersList().filter((o) => {
+      if (filterTick && o.tick !== filterTick) return false;
+      if (filterStatus !== "ALL" && o.status !== filterStatus) return false;
+      if (filterSeller && o.seller !== filterSeller) return false;
+      if (filterBuyer && o.buyer !== filterBuyer) return false;
+      return true;
+    });
+
+    matched.sort((a, b) => {
+      if (sortMode === "price_asc" || sortMode === "price_desc") {
+        const lhs = a.priceWei * b.amt;
+        const rhs = b.priceWei * a.amt;
+        if (lhs !== rhs) {
+          const cmp = lhs < rhs ? -1 : 1;
+          return sortMode === "price_asc" ? cmp : -cmp;
+        }
+        if (a.priceWei !== b.priceWei) {
+          const cmp = a.priceWei < b.priceWei ? -1 : 1;
+          return sortMode === "price_asc" ? cmp : -cmp;
+        }
+      } else if (sortMode === "amt_desc") {
+        if (a.amt !== b.amt) return a.amt > b.amt ? -1 : 1;
+      }
+      const blkA = a.closedBlock ?? a.listedBlock;
+      const blkB = b.closedBlock ?? b.listedBlock;
+      if (blkA !== blkB) return blkA > blkB ? -1 : 1;
+      const idxA = a.closedTxIndex ?? a.listedTxIndex;
+      const idxB = b.closedTxIndex ?? b.listedTxIndex;
+      return idxB - idxA;
+    });
+
+    return {
+      total: matched.length,
+      offset,
+      limit,
+      orders: limit > 0 ? matched.slice(offset, offset + limit) : [],
+    };
+  }
+
+  getRecentMarketActivity(opts?: {
+    tick?: string;
+    address?: string;
+    limit?: number;
+  }): MarketActivityItem[] {
+    const filterTick = opts?.tick ? opts.tick.toUpperCase() : null;
+    const filterAddr = opts?.address ? opts.address.toLowerCase() : null;
+    const limit = sanitizeQueryLimit(opts?.limit, 50, 200);
+    if (limit === 0) return [];
+
+    const events: MarketActivityItem[] = [];
+    for (const o of this.getEffectiveOrdersList()) {
+      if (filterTick && o.tick !== filterTick) continue;
+      if (!filterAddr || o.seller === filterAddr) {
+        events.push({
+          kind: "LIST",
+          orderId: o.id,
+          tick: o.tick,
+          amt: o.amt,
+          priceWei: o.priceWei,
+          seller: o.seller,
+          blockNumber: o.listedBlock,
+          transactionIndex: o.listedTxIndex,
+          txHash: o.listedTxHash,
+          timestamp: o.listedTimestamp,
+        });
+      }
+      if (
+        o.status === "FILLED" &&
+        o.closedBlock !== undefined &&
+        (!filterAddr || o.seller === filterAddr || o.buyer === filterAddr)
+      ) {
+        events.push({
+          kind: "SALE",
+          orderId: o.id,
+          tick: o.tick,
+          amt: o.amt,
+          priceWei: o.priceWei,
+          seller: o.seller,
+          buyer: o.buyer,
+          blockNumber: o.closedBlock,
+          transactionIndex: o.closedTxIndex ?? 0,
+          txHash: o.closedTxHash ?? o.listedTxHash,
+          timestamp: o.closedTimestamp ?? 0,
+        });
+      } else if (
+        o.status === "CANCELLED" &&
+        o.closedBlock !== undefined &&
+        (!filterAddr || o.seller === filterAddr)
+      ) {
+        events.push({
+          kind: "CANCEL",
+          orderId: o.id,
+          tick: o.tick,
+          amt: o.amt,
+          priceWei: o.priceWei,
+          seller: o.seller,
+          blockNumber: o.closedBlock,
+          transactionIndex: o.closedTxIndex ?? 0,
+          txHash: o.closedTxHash ?? o.listedTxHash,
+          timestamp: o.closedTimestamp ?? 0,
+        });
+      }
+    }
+
+    events.sort((a, b) => {
+      if (a.blockNumber !== b.blockNumber) return a.blockNumber > b.blockNumber ? -1 : 1;
+      if (a.transactionIndex !== b.transactionIndex) return b.transactionIndex - a.transactionIndex;
+      return a.kind === "SALE" ? -1 : 1;
+    });
+
+    return events.slice(0, limit);
   }
 
   getTip(): StoredBlockHeader | null {
@@ -907,6 +1258,28 @@ export class SqliteStateStore {
         }
       }
 
+      if (mutations.upsertedOrders) {
+        for (const ord of mutations.upsertedOrders) {
+          this.stmtUpsertMarketOrder.run(
+            ord.id,
+            ord.tick,
+            ord.seller,
+            ord.amt.toString(),
+            ord.priceWei.toString(),
+            ord.status,
+            Number(ord.listedBlock),
+            ord.listedTxHash,
+            ord.listedTxIndex,
+            ord.listedTimestamp,
+            ord.buyer ?? null,
+            ord.closedBlock !== undefined ? Number(ord.closedBlock) : null,
+            ord.closedTxHash ?? null,
+            ord.closedTxIndex ?? null,
+            ord.closedTimestamp ?? null
+          );
+        }
+      }
+
       for (let seq = 0; seq < mutations.undoEntries.length; seq++) {
         const u = mutations.undoEntries[seq]!;
         insertUndo.run(blockNumSql, seq, u.kind, u.tick, JSON.stringify(u));
@@ -959,6 +1332,11 @@ export class SqliteStateStore {
     for (const b of mutations.updatedBalances) {
       this.recordOrigBalance(b.tick, b.address);
     }
+    if (mutations.upsertedOrders) {
+      for (const ord of mutations.upsertedOrders) {
+        this.recordOrigOrder(ord.id);
+      }
+    }
 
     this.blocksByNumber.set(storedHdr.number, storedHdr);
     this.blocksByHash.set(storedHdr.hash, storedHdr);
@@ -975,6 +1353,11 @@ export class SqliteStateStore {
     }
     for (const b of mutations.updatedBalances) {
       this.setCachedBalance(b.tick, b.address, b.balance);
+    }
+    if (mutations.upsertedOrders) {
+      for (const ord of mutations.upsertedOrders) {
+        this.marketOrders.set(ord.id, { ...ord });
+      }
     }
     if (this.persistSettlements) {
       this.totalSettlementsCount += mutations.settlements.length;
@@ -1038,6 +1421,20 @@ export class SqliteStateStore {
 
     const deletedTicks = new Set<string>();
     const updatedTicks = new Set<string>();
+    const workingOrders = new Map<string, MarketOrderRecord>();
+    const upsertedOrderIds = new Set<string>();
+    const deletedOrderIds = new Set<string>();
+
+    const getOrd = (id: string): MarketOrderRecord | undefined => {
+      if (deletedOrderIds.has(id)) return undefined;
+      const local = workingOrders.get(id);
+      if (local) return local;
+      const cur = this.marketOrders.get(id);
+      if (!cur) return undefined;
+      const copy = { ...cur };
+      workingOrders.set(id, copy);
+      return copy;
+    };
 
     for (const entry of undoEntries) {
       if (entry.kind === "transfer") {
@@ -1078,6 +1475,51 @@ export class SqliteStateStore {
         workingTokens.delete(entry.tick);
         updatedTicks.delete(entry.tick);
         deletedTicks.add(entry.tick);
+      } else if (entry.kind === "list") {
+        const ord = getOrd(entry.id);
+        const amt = BigInt(entry.amt);
+        if (!ord || ord.status !== "OPEN") {
+          throw new Error(`UndoLog integrity error on list rollback for order ${entry.id}`);
+        }
+        setBal(entry.tick, entry.seller, getBal(entry.tick, entry.seller) + amt);
+        workingOrders.delete(entry.id);
+        upsertedOrderIds.delete(entry.id);
+        deletedOrderIds.add(entry.id);
+      } else if (entry.kind === "unlist") {
+        const ord = getOrd(entry.id);
+        const amt = BigInt(entry.amt);
+        if (!ord || ord.status !== "CANCELLED") {
+          throw new Error(`UndoLog integrity error on unlist rollback for order ${entry.id}`);
+        }
+        const sellerBal = getBal(entry.tick, entry.seller);
+        if (sellerBal < amt) {
+          throw new Error(`UndoLog integrity error: seller ${entry.seller} balance ${sellerBal} < ${amt}`);
+        }
+        setBal(entry.tick, entry.seller, sellerBal - amt);
+        ord.status = "OPEN";
+        ord.closedBlock = undefined;
+        ord.closedTxHash = undefined;
+        ord.closedTxIndex = undefined;
+        ord.closedTimestamp = undefined;
+        upsertedOrderIds.add(entry.id);
+      } else if (entry.kind === "buy") {
+        const ord = getOrd(entry.id);
+        const amt = BigInt(entry.amt);
+        if (!ord || ord.status !== "FILLED") {
+          throw new Error(`UndoLog integrity error on buy rollback for order ${entry.id}`);
+        }
+        const buyerBal = getBal(entry.tick, entry.buyer);
+        if (buyerBal < amt) {
+          throw new Error(`UndoLog integrity error: buyer ${entry.buyer} balance ${buyerBal} < ${amt}`);
+        }
+        setBal(entry.tick, entry.buyer, buyerBal - amt);
+        ord.status = "OPEN";
+        ord.buyer = undefined;
+        ord.closedBlock = undefined;
+        ord.closedTxHash = undefined;
+        ord.closedTxIndex = undefined;
+        ord.closedTimestamp = undefined;
+        upsertedOrderIds.add(entry.id);
       }
     }
 
@@ -1113,6 +1555,29 @@ export class SqliteStateStore {
             upsertBalSql.run(tick, addr, bal.toString());
           }
         }
+      }
+      for (const id of deletedOrderIds) {
+        this.stmtDeleteMarketOrder.run(id);
+      }
+      for (const id of upsertedOrderIds) {
+        const ord = workingOrders.get(id)!;
+        this.stmtUpsertMarketOrder.run(
+          ord.id,
+          ord.tick,
+          ord.seller,
+          ord.amt.toString(),
+          ord.priceWei.toString(),
+          ord.status,
+          Number(ord.listedBlock),
+          ord.listedTxHash,
+          ord.listedTxIndex,
+          ord.listedTimestamp,
+          ord.buyer ?? null,
+          ord.closedBlock !== undefined ? Number(ord.closedBlock) : null,
+          ord.closedTxHash ?? null,
+          ord.closedTxIndex ?? null,
+          ord.closedTimestamp ?? null
+        );
       }
 
       const oldSettlementRows = this.persistSettlements
@@ -1178,6 +1643,12 @@ export class SqliteStateStore {
         this.recordOrigBalance(tick, addr);
       }
     }
+    for (const id of deletedOrderIds) {
+      this.recordOrigOrder(id);
+    }
+    for (const id of upsertedOrderIds) {
+      this.recordOrigOrder(id);
+    }
 
     // Commit inverse updates to synchronized RAM cache
     for (const tick of deletedTicks) {
@@ -1193,6 +1664,12 @@ export class SqliteStateStore {
       for (const [addr, bal] of addrMap.entries()) {
         this.setCachedBalance(tick, addr, bal);
       }
+    }
+    for (const id of deletedOrderIds) {
+      this.marketOrders.delete(id);
+    }
+    for (const id of upsertedOrderIds) {
+      this.marketOrders.set(id, { ...workingOrders.get(id)! });
     }
 
     this.blocksByNumber.delete(target.number);
@@ -1281,6 +1758,19 @@ export class SqliteStateStore {
     for (const b of dbBals) {
       if (this.getBalance(b.tick, b.address).toString() !== b.balance) {
         throw new Error(`Cache balance mismatch for ${b.tick}:${b.address}`);
+      }
+    }
+
+    const dbOrders = this.db
+      .prepare("SELECT id, status FROM market_orders")
+      .all() as Array<{ id: string; status: MarketOrderStatus }>;
+    if (dbOrders.length !== this.marketOrders.size) {
+      throw new Error(`Cache market_orders count mismatch: sql=${dbOrders.length}, ram=${this.marketOrders.size}`);
+    }
+    for (const o of dbOrders) {
+      const cached = this.marketOrders.get(o.id);
+      if (!cached || cached.status !== o.status) {
+        throw new Error(`Cache market_orders mismatch on ${o.id}`);
       }
     }
   }

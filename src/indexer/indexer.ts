@@ -2,6 +2,8 @@
 
 import { availableParallelism } from "node:os";
 import {
+  EQC20_MARKET_ACTIVATION_HEIGHT,
+  EQC20_MARKET_ADDRESS,
   MAX_U64,
   SINGLE_MINT_PER_ADDR_PER_BLOCK_HEIGHT,
   ZERO_ADDRESS,
@@ -24,6 +26,7 @@ import type {
   BlockCommitResult,
   ChainBlock,
   ChainTransaction,
+  MarketOrderRecord,
   PipelineMetrics,
   StateSnapshot,
   StoredBlockHeader,
@@ -40,6 +43,8 @@ export interface Eqc20IndexerOptions {
   persistSettlements?: boolean;
   undoRetentionBlocks?: number;
   singleMintPerBlockFrom?: bigint | number;
+  marketAddress?: string;
+  marketActivationHeight?: bigint | number;
 }
 
 const HEX_DATA_PREFIX = "646174613a2c";
@@ -98,12 +103,15 @@ interface Stage2PassedItem {
   normHash: string;
   normFrom: string;
   normTo: string;
+  valBig: bigint;
   txNonce: bigint;
   parsed: ParseSuccess;
 }
 
 export class Eqc20Indexer {
   readonly store: SqliteStateStore;
+  readonly marketAddress: string;
+  readonly marketActivationHeight: bigint;
   private readonly pool: QuantumWorkerPool;
   private readonly ownsPool: boolean;
   private readonly singleMintPerBlockFrom: bigint;
@@ -122,6 +130,15 @@ export class Eqc20Indexer {
       options.singleMintPerBlockFrom !== undefined
         ? BigInt(options.singleMintPerBlockFrom)
         : SINGLE_MINT_PER_ADDR_PER_BLOCK_HEIGHT;
+    this.marketAddress = options.marketAddress
+      ? normalizeAddress20(options.marketAddress)
+      : EQC20_MARKET_ADDRESS;
+    this.marketActivationHeight =
+      options.marketActivationHeight !== undefined
+        ? BigInt(options.marketActivationHeight)
+        : BigInt(options.chainId) === 1n
+          ? EQC20_MARKET_ACTIVATION_HEIGHT
+          : 0n;
   }
 
   getTip(): StoredBlockHeader | null {
@@ -236,6 +253,9 @@ export class Eqc20Indexer {
             appliedDeploys: 0,
             appliedMints: 0,
             appliedTransfers: 0,
+            appliedLists: 0,
+            appliedUnlists: 0,
+            appliedBuys: 0,
           },
           settlements: [],
         };
@@ -307,6 +327,9 @@ export class Eqc20Indexer {
       appliedDeploys: 0,
       appliedMints: 0,
       appliedTransfers: 0,
+      appliedLists: 0,
+      appliedUnlists: 0,
+      appliedBuys: 0,
     };
 
     const settlementsByIndex = new Map<number, TxSettlementRecord>();
@@ -402,7 +425,37 @@ export class Eqc20Indexer {
         continue;
       }
 
-      if (valBig !== 0n) {
+      if (valBig < 0n) {
+        metrics.stage1Rejected++;
+        settlementsByIndex.set(tx.transactionIndex, {
+          blockNumber: blockNum,
+          transactionIndex: tx.transactionIndex,
+          txHash: normTxHash,
+          op: null,
+          tick: null,
+          applied: false,
+          stage: "STAGE1_ADMISSION",
+          outcome: "REJECT_INVALID_TX_FIELDS",
+        });
+        continue;
+      }
+
+      const marketActive = blockNum >= this.marketActivationHeight;
+      let preNormTo: string | null = null;
+      if (tx.to !== null && tx.to !== undefined) {
+        try {
+          preNormTo = normalizeAddress20(tx.to);
+        } catch {
+          preNormTo = null;
+        }
+      }
+      const mayCarryMarketBuyValue =
+        marketActive &&
+        preNormTo !== null &&
+        preNormTo === this.marketAddress &&
+        hasCandidateEnvelope(tx.input);
+
+      if (valBig !== 0n && !mayCarryMarketBuyValue) {
         metrics.stage1Rejected++;
         settlementsByIndex.set(tx.transactionIndex, {
           blockNumber: blockNum,
@@ -497,6 +550,52 @@ export class Eqc20Indexer {
         continue;
       }
 
+      if (parsed.op !== "buy" && valBig !== 0n) {
+        metrics.stage1Rejected++;
+        settlementsByIndex.set(tx.transactionIndex, {
+          blockNumber: blockNum,
+          transactionIndex: tx.transactionIndex,
+          txHash: normTxHash,
+          op: parsed.op,
+          tick: "tick" in parsed ? parsed.tick : null,
+          applied: false,
+          stage: "STAGE1_ADMISSION",
+          outcome: "REJECT_NONZERO_VALUE",
+        });
+        continue;
+      }
+
+      if (parsed.op === "list" || parsed.op === "unlist" || parsed.op === "buy") {
+        if (!marketActive) {
+          metrics.stage2Rejected++;
+          settlementsByIndex.set(tx.transactionIndex, {
+            blockNumber: blockNum,
+            transactionIndex: tx.transactionIndex,
+            txHash: normTxHash,
+            op: parsed.op,
+            tick: parsed.op === "list" ? parsed.tick : null,
+            applied: false,
+            stage: "STAGE2_LEXICAL",
+            outcome: "REJECT_MARKET_NOT_ACTIVE",
+          });
+          continue;
+        }
+        if (normTo !== this.marketAddress) {
+          metrics.stage2Rejected++;
+          settlementsByIndex.set(tx.transactionIndex, {
+            blockNumber: blockNum,
+            transactionIndex: tx.transactionIndex,
+            txHash: normTxHash,
+            op: parsed.op,
+            tick: parsed.op === "list" ? parsed.tick : null,
+            applied: false,
+            stage: "STAGE2_LEXICAL",
+            outcome: "REJECT_MARKET_TO_REQUIRED",
+          });
+          continue;
+        }
+      }
+
       if ((parsed.op === "deploy" || parsed.op === "mint") && normTo !== normFrom) {
         metrics.stage2Rejected++;
         settlementsByIndex.set(tx.transactionIndex, {
@@ -512,19 +611,35 @@ export class Eqc20Indexer {
         continue;
       }
 
-      if (parsed.op === "transfer" && normTo === ZERO_ADDRESS) {
-        metrics.stage2Rejected++;
-        settlementsByIndex.set(tx.transactionIndex, {
-          blockNumber: blockNum,
-          transactionIndex: tx.transactionIndex,
-          txHash: normTxHash,
-          op: "transfer",
-          tick: parsed.tick,
-          applied: false,
-          stage: "STAGE2_LEXICAL",
-          outcome: "REJECT_ZERO_ADDRESS_TRANSFER",
-        });
-        continue;
+      if (parsed.op === "transfer") {
+        if (normTo === ZERO_ADDRESS) {
+          metrics.stage2Rejected++;
+          settlementsByIndex.set(tx.transactionIndex, {
+            blockNumber: blockNum,
+            transactionIndex: tx.transactionIndex,
+            txHash: normTxHash,
+            op: "transfer",
+            tick: parsed.tick,
+            applied: false,
+            stage: "STAGE2_LEXICAL",
+            outcome: "REJECT_ZERO_ADDRESS_TRANSFER",
+          });
+          continue;
+        }
+        if (marketActive && normTo === this.marketAddress) {
+          metrics.stage2Rejected++;
+          settlementsByIndex.set(tx.transactionIndex, {
+            blockNumber: blockNum,
+            transactionIndex: tx.transactionIndex,
+            txHash: normTxHash,
+            op: "transfer",
+            tick: parsed.tick,
+            applied: false,
+            stage: "STAGE2_LEXICAL",
+            outcome: "REJECT_MARKET_TO_REQUIRED",
+          });
+          continue;
+        }
       }
 
       stage2Survivors.push({
@@ -532,6 +647,7 @@ export class Eqc20Indexer {
         normHash: normTxHash,
         normFrom,
         normTo,
+        valBig,
         txNonce: nonceBig,
         parsed,
       });
@@ -749,8 +865,22 @@ export class Eqc20Indexer {
     const newTokens: TokenRecord[] = [];
     const updatedMintedTicks = new Set<string>();
     const workingBalances = new Map<string, Map<string, bigint>>();
+    const workingOrders = new Map<string, MarketOrderRecord>();
+    const upsertedOrdersMap = new Map<string, MarketOrderRecord>();
     const undoEntries: UndoEntry[] = [];
     const mintedSendersInBlock = new Set<string>();
+
+    const getWorkingOrder = (id: string): MarketOrderRecord | undefined => {
+      const local = workingOrders.get(id);
+      if (local) return local;
+      const persisted = this.store.getMarketOrder(id);
+      if (persisted) {
+        const clone = { ...persisted };
+        workingOrders.set(id, clone);
+        return clone;
+      }
+      return undefined;
+    };
 
     const getWorkingToken = (tick: string): TokenRecord | undefined => {
       const local = workingTokens.get(tick);
@@ -1003,6 +1133,282 @@ export class Eqc20Indexer {
           stage: "STAGE5_COMMIT",
           outcome: "APPLIED_TRANSFER",
         });
+        continue;
+      }
+
+      if (p.op === "list") {
+        if (!getWorkingToken(p.tick)) {
+          metrics.stage5Rejected++;
+          settlementsByIndex.set(txIdx, {
+            blockNumber: blockNum,
+            transactionIndex: txIdx,
+            txHash: item.normHash,
+            op: "list",
+            tick: p.tick,
+            orderId: p.id,
+            priceWei: p.price,
+            applied: false,
+            stage: "STAGE5_COMMIT",
+            outcome: "REJECT_TICK_NOT_FOUND",
+          });
+          continue;
+        }
+        if (getWorkingOrder(p.id)) {
+          metrics.stage5Rejected++;
+          settlementsByIndex.set(txIdx, {
+            blockNumber: blockNum,
+            transactionIndex: txIdx,
+            txHash: item.normHash,
+            op: "list",
+            tick: p.tick,
+            orderId: p.id,
+            priceWei: p.price,
+            applied: false,
+            stage: "STAGE5_COMMIT",
+            outcome: "REJECT_ORDER_EXISTS",
+          });
+          continue;
+        }
+
+        const amtBig = BigInt(p.amt);
+        const priceBig = BigInt(p.price);
+        const sellerBal = getWorkingBalance(p.tick, item.normFrom);
+        if (sellerBal < amtBig) {
+          metrics.stage5Rejected++;
+          settlementsByIndex.set(txIdx, {
+            blockNumber: blockNum,
+            transactionIndex: txIdx,
+            txHash: item.normHash,
+            op: "list",
+            tick: p.tick,
+            orderId: p.id,
+            priceWei: p.price,
+            applied: false,
+            stage: "STAGE5_COMMIT",
+            outcome: "REJECT_INSUFFICIENT_BALANCE",
+          });
+          continue;
+        }
+
+        setWorkingBalance(p.tick, item.normFrom, sellerBal - amtBig);
+        const ord: MarketOrderRecord = {
+          id: p.id,
+          tick: p.tick,
+          seller: item.normFrom,
+          amt: amtBig,
+          priceWei: priceBig,
+          status: "OPEN",
+          listedBlock: blockNum,
+          listedTxHash: item.normHash,
+          listedTxIndex: txIdx,
+          listedTimestamp: block.timestamp ?? 0,
+        };
+        workingOrders.set(p.id, ord);
+        upsertedOrdersMap.set(p.id, ord);
+        undoEntries.push({
+          kind: "list",
+          tick: p.tick,
+          id: p.id,
+          seller: item.normFrom,
+          amt: amtBig.toString(),
+        });
+        metrics.appliedLists++;
+
+        settlementsByIndex.set(txIdx, {
+          blockNumber: blockNum,
+          transactionIndex: txIdx,
+          txHash: item.normHash,
+          op: "list",
+          tick: p.tick,
+          requestedAmt: p.amt,
+          creditedAmt: p.price,
+          orderId: p.id,
+          priceWei: p.price,
+          applied: true,
+          stage: "STAGE5_COMMIT",
+          outcome: "APPLIED_LIST",
+        });
+        continue;
+      }
+
+      if (p.op === "unlist") {
+        const ord = getWorkingOrder(p.id);
+        if (!ord) {
+          metrics.stage5Rejected++;
+          settlementsByIndex.set(txIdx, {
+            blockNumber: blockNum,
+            transactionIndex: txIdx,
+            txHash: item.normHash,
+            op: "unlist",
+            tick: null,
+            orderId: p.id,
+            applied: false,
+            stage: "STAGE5_COMMIT",
+            outcome: "REJECT_ORDER_NOT_FOUND",
+          });
+          continue;
+        }
+        if (ord.status !== "OPEN") {
+          metrics.stage5Rejected++;
+          settlementsByIndex.set(txIdx, {
+            blockNumber: blockNum,
+            transactionIndex: txIdx,
+            txHash: item.normHash,
+            op: "unlist",
+            tick: ord.tick,
+            orderId: p.id,
+            applied: false,
+            stage: "STAGE5_COMMIT",
+            outcome: "REJECT_ORDER_NOT_OPEN",
+          });
+          continue;
+        }
+        if (ord.seller !== item.normFrom) {
+          metrics.stage5Rejected++;
+          settlementsByIndex.set(txIdx, {
+            blockNumber: blockNum,
+            transactionIndex: txIdx,
+            txHash: item.normHash,
+            op: "unlist",
+            tick: ord.tick,
+            orderId: p.id,
+            applied: false,
+            stage: "STAGE5_COMMIT",
+            outcome: "REJECT_NOT_ORDER_SELLER",
+          });
+          continue;
+        }
+
+        ord.status = "CANCELLED";
+        ord.closedBlock = blockNum;
+        ord.closedTxHash = item.normHash;
+        ord.closedTxIndex = txIdx;
+        ord.closedTimestamp = block.timestamp ?? 0;
+        upsertedOrdersMap.set(ord.id, ord);
+
+        setWorkingBalance(ord.tick, ord.seller, getWorkingBalance(ord.tick, ord.seller) + ord.amt);
+        undoEntries.push({
+          kind: "unlist",
+          tick: ord.tick,
+          id: ord.id,
+          seller: ord.seller,
+          amt: ord.amt.toString(),
+        });
+        metrics.appliedUnlists++;
+
+        settlementsByIndex.set(txIdx, {
+          blockNumber: blockNum,
+          transactionIndex: txIdx,
+          txHash: item.normHash,
+          op: "unlist",
+          tick: ord.tick,
+          requestedAmt: ord.amt.toString(),
+          orderId: ord.id,
+          priceWei: ord.priceWei.toString(),
+          applied: true,
+          stage: "STAGE5_COMMIT",
+          outcome: "APPLIED_UNLIST",
+        });
+        continue;
+      }
+
+      if (p.op === "buy") {
+        const ord = getWorkingOrder(p.id);
+        if (!ord) {
+          metrics.stage5Rejected++;
+          settlementsByIndex.set(txIdx, {
+            blockNumber: blockNum,
+            transactionIndex: txIdx,
+            txHash: item.normHash,
+            op: "buy",
+            tick: null,
+            orderId: p.id,
+            applied: false,
+            stage: "STAGE5_COMMIT",
+            outcome: "REJECT_ORDER_NOT_FOUND",
+          });
+          continue;
+        }
+        if (ord.status !== "OPEN") {
+          metrics.stage5Rejected++;
+          settlementsByIndex.set(txIdx, {
+            blockNumber: blockNum,
+            transactionIndex: txIdx,
+            txHash: item.normHash,
+            op: "buy",
+            tick: ord.tick,
+            orderId: p.id,
+            applied: false,
+            stage: "STAGE5_COMMIT",
+            outcome: "REJECT_ORDER_NOT_OPEN",
+          });
+          continue;
+        }
+        if (ord.seller === item.normFrom) {
+          metrics.stage5Rejected++;
+          settlementsByIndex.set(txIdx, {
+            blockNumber: blockNum,
+            transactionIndex: txIdx,
+            txHash: item.normHash,
+            op: "buy",
+            tick: ord.tick,
+            orderId: p.id,
+            applied: false,
+            stage: "STAGE5_COMMIT",
+            outcome: "REJECT_SELF_BUY",
+          });
+          continue;
+        }
+        if (item.valBig !== ord.priceWei) {
+          metrics.stage5Rejected++;
+          settlementsByIndex.set(txIdx, {
+            blockNumber: blockNum,
+            transactionIndex: txIdx,
+            txHash: item.normHash,
+            op: "buy",
+            tick: ord.tick,
+            orderId: p.id,
+            applied: false,
+            stage: "STAGE5_COMMIT",
+            outcome: "REJECT_PRICE_MISMATCH",
+          });
+          continue;
+        }
+
+        ord.status = "FILLED";
+        ord.buyer = item.normFrom;
+        ord.closedBlock = blockNum;
+        ord.closedTxHash = item.normHash;
+        ord.closedTxIndex = txIdx;
+        ord.closedTimestamp = block.timestamp ?? 0;
+        upsertedOrdersMap.set(ord.id, ord);
+
+        setWorkingBalance(ord.tick, item.normFrom, getWorkingBalance(ord.tick, item.normFrom) + ord.amt);
+        undoEntries.push({
+          kind: "buy",
+          tick: ord.tick,
+          id: ord.id,
+          buyer: item.normFrom,
+          amt: ord.amt.toString(),
+        });
+        metrics.appliedBuys++;
+
+        settlementsByIndex.set(txIdx, {
+          blockNumber: blockNum,
+          transactionIndex: txIdx,
+          txHash: item.normHash,
+          from: item.normFrom,
+          to: ord.seller,
+          op: "buy",
+          tick: ord.tick,
+          requestedAmt: ord.amt.toString(),
+          creditedAmt: ord.amt.toString(),
+          orderId: ord.id,
+          priceWei: ord.priceWei.toString(),
+          applied: true,
+          stage: "STAGE5_COMMIT",
+          outcome: "APPLIED_BUY",
+        });
       }
     }
 
@@ -1048,7 +1454,11 @@ export class Eqc20Indexer {
       }
       let requestedAmt = rec.requestedAmt;
       if (!requestedAmt && surv) {
-        if (surv.parsed.op === "mint" || surv.parsed.op === "transfer") {
+        if (
+          surv.parsed.op === "mint" ||
+          surv.parsed.op === "transfer" ||
+          surv.parsed.op === "list"
+        ) {
           requestedAmt = surv.parsed.amt;
         } else if (surv.parsed.op === "deploy") {
           requestedAmt = surv.parsed.max;
@@ -1062,7 +1472,12 @@ export class Eqc20Indexer {
       };
     });
     const appliedCount =
-      metrics.appliedDeploys + metrics.appliedMints + metrics.appliedTransfers;
+      metrics.appliedDeploys +
+      metrics.appliedMints +
+      metrics.appliedTransfers +
+      metrics.appliedLists +
+      metrics.appliedUnlists +
+      metrics.appliedBuys;
 
     const header: StoredBlockHeader = {
       number: blockNum,
@@ -1085,6 +1500,7 @@ export class Eqc20Indexer {
       newTokens,
       updatedMinted,
       updatedBalances,
+      upsertedOrders: Array.from(upsertedOrdersMap.values()),
       undoEntries,
       settlements: persistedSettlements,
     });

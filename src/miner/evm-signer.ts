@@ -434,7 +434,7 @@ export interface Eip1559TxInput {
   maxPriorityFeePerGas: bigint;
   maxFeePerGas: bigint;
   gasLimit: bigint;
-  to: string;
+  to: string | null;
   value: bigint;
   dataHex: string;
 }
@@ -450,8 +450,9 @@ export function signEip1559Transaction(
   tx: Eip1559TxInput,
   privateKeyHex: string
 ): SignedEip1559Tx {
-  const toBytes = hexToBytesStrict(tx.to);
-  if (toBytes.length !== 20) {
+  const isContractCreation = tx.to === null || tx.to === "";
+  const toBytes = isContractCreation ? Buffer.alloc(0) : hexToBytesStrict(tx.to!);
+  if (!isContractCreation && toBytes.length !== 20) {
     throw new Error(`EIP-1559 tx.to must be 20 bytes, got ${toBytes.length}`);
   }
   if (tx.maxFeePerGas < tx.maxPriorityFeePerGas) {

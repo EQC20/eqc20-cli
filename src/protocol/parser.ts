@@ -5,6 +5,8 @@ import {
   CALLDATA_ZERO_TOKEN,
   DATA_PREFIX_BYTES,
   EIP7623_FLOOR_TOKEN_GAS,
+  EQC20_MARKET_MAX_PRICE_WEI,
+  EQC20_MARKET_MIN_PRICE_WEI,
   MAX_CALLDATA_BYTES,
   MAX_DELAY,
   MAX_DRIFT,
@@ -92,6 +94,17 @@ export function splitCompositeQnonceHex(qnonce: string): [string, string, string
 
 const TRANSFER_RE =
   /^\{"p":"eqc-20","op":"transfer","tick":"([A-Z0-9]{4,8})","amt":"([1-9][0-9]{0,38})"\}$/;
+
+const ORDER_ID_RE = /^[0-9a-f]{32}$/;
+
+const LIST_RE =
+  /^\{"p":"eqc-20","op":"list","id":"([0-9a-f]{32})","tick":"([A-Z0-9]{4,8})","amt":"([1-9][0-9]{0,38})","price":"([1-9][0-9]{0,26})"\}$/;
+
+const UNLIST_RE =
+  /^\{"p":"eqc-20","op":"unlist","id":"([0-9a-f]{32})"\}$/;
+
+const BUY_RE =
+  /^\{"p":"eqc-20","op":"buy","id":"([0-9a-f]{32})"\}$/;
 
 /**
  * Stage 1 ultra-fast envelope check on raw bytes or hex string before full parsing.
@@ -217,6 +230,48 @@ export function parseCanonicalCalldata(input: string | Uint8Array): ParseResult 
     };
   }
 
+  m = LIST_RE.exec(body);
+  if (m) {
+    const id = m[1]!;
+    const tick = m[2]!;
+    const amtVal = BigInt(m[3]!);
+    const priceVal = BigInt(m[4]!);
+    if (
+      amtVal < 1n ||
+      amtVal > MAX_U128 ||
+      priceVal < EQC20_MARKET_MIN_PRICE_WEI ||
+      priceVal > EQC20_MARKET_MAX_PRICE_WEI
+    ) {
+      return { ok: false, code: "ERR_RANGE" };
+    }
+    return {
+      ok: true,
+      op: "list",
+      id,
+      tick,
+      amt: amtVal.toString(),
+      price: priceVal.toString(),
+    };
+  }
+
+  m = UNLIST_RE.exec(body);
+  if (m) {
+    return {
+      ok: true,
+      op: "unlist",
+      id: m[1]!,
+    };
+  }
+
+  m = BUY_RE.exec(body);
+  if (m) {
+    return {
+      ok: true,
+      op: "buy",
+      id: m[1]!,
+    };
+  }
+
   return { ok: false, code: "ERR_SCHEMA" };
 }
 
@@ -321,6 +376,44 @@ export function encodeTransferCalldata(params: {
   }
   const amtStr = toCanonicalPosIntStr(params.amt, "amt");
   const ascii = `data:,{"p":"eqc-20","op":"transfer","tick":"${params.tick}","amt":"${amtStr}"}`;
+  return finalizeEncoded(ascii);
+}
+
+export function encodeListCalldata(params: {
+  id: string;
+  tick: string;
+  amt: bigint | string;
+  price: bigint | string;
+}): EncodedCalldata {
+  if (!ORDER_ID_RE.test(params.id)) {
+    throw new Error(`Invalid 32-hex lowercase order id: ${params.id}`);
+  }
+  if (!TICK_RE.test(params.tick)) {
+    throw new Error(`Invalid tick: ${params.tick}`);
+  }
+  const amtStr = toCanonicalPosIntStr(params.amt, "amt");
+  const priceStr = toCanonicalPosIntStr(params.price, "price");
+  const priceBig = BigInt(priceStr);
+  if (priceBig < EQC20_MARKET_MIN_PRICE_WEI || priceBig > EQC20_MARKET_MAX_PRICE_WEI) {
+    throw new Error(`Order price out of range [${EQC20_MARKET_MIN_PRICE_WEI}..${EQC20_MARKET_MAX_PRICE_WEI}] wei`);
+  }
+  const ascii = `data:,{"p":"eqc-20","op":"list","id":"${params.id}","tick":"${params.tick}","amt":"${amtStr}","price":"${priceStr}"}`;
+  return finalizeEncoded(ascii);
+}
+
+export function encodeUnlistCalldata(params: { id: string }): EncodedCalldata {
+  if (!ORDER_ID_RE.test(params.id)) {
+    throw new Error(`Invalid 32-hex lowercase order id: ${params.id}`);
+  }
+  const ascii = `data:,{"p":"eqc-20","op":"unlist","id":"${params.id}"}`;
+  return finalizeEncoded(ascii);
+}
+
+export function encodeBuyCalldata(params: { id: string }): EncodedCalldata {
+  if (!ORDER_ID_RE.test(params.id)) {
+    throw new Error(`Invalid 32-hex lowercase order id: ${params.id}`);
+  }
+  const ascii = `data:,{"p":"eqc-20","op":"buy","id":"${params.id}"}`;
   return finalizeEncoded(ascii);
 }
 

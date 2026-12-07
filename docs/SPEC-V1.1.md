@@ -52,6 +52,16 @@
      data:,{"p":"eqc-20","op":"transfer","tick":"<TICK>","amt":"<AMT>"}
      ```
 
+   - **Marketplace (`list` / `unlist` / `buy` — `tx.to == 0xC735FDbd0B0452318F3f2AD30CEcB02CAFB5CBD1` from Block `#26,579,308`):**
+     ```text
+     data:,{"p":"eqc-20","op":"list","id":"<ORDER_ID>","tick":"<TICK>","amt":"<AMT>","price":"<PRICE_WEI>"}
+     data:,{"p":"eqc-20","op":"unlist","id":"<ORDER_ID>"}
+     data:,{"p":"eqc-20","op":"buy","id":"<ORDER_ID>"}
+     ```
+     - `ORDER_ID`: 32 lowercase hex characters `[0-9a-f]{32}` (`bytes16` unique order identifier).
+     - `PRICE_WEI`: `[1-9][0-9]{0,26}` satisfying $100 \le \text{PRICE\_WEI} \le 2^{88}-1$.
+     - `list` and `unlist` require `tx.value == 0`; `buy` requires `tx.value == PRICE_WEI` and atomically settles ETH on-chain via `Eqc20Market` (reverting on simultaneous double-buy or cancelled orders so losing buyers retain 100% of their ETH).
+
 3. **EIP-7623 Mainnet Gas Accounting (Type-2 EOA Transaction, Empty AccessList):**
    All payload bytes are non-zero ASCII (4 tokens/byte), settling at the EIP-7623 floor $\text{Gas} = 21000 + 10 \times 4B = 21000 + 40B$:
 

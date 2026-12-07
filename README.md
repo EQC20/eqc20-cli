@@ -19,6 +19,7 @@ Official **EQC-20 V1.2** Proof-of-Interference protocol implementation and multi
 | **Per-Block Address Limit** | `1 mint / block / address` | Enforced from Mainnet Block `#26,579,170` onward (prevents single-wallet nonce-pipelining bursts) |
 | **Anchor Drift (`drift`)** | `32 blocks` | Proof validity window (`1 ≤ inclusionBlock - anchor ≤ 32`, ~6.4 min) |
 | **Mint Gas Cost** | `25,840 gas` | Fixed EIP-7623 self-addressed calldata cost (121 ASCII bytes, zero contract storage) |
+| **Marketplace Contract** | `0xC735FDbd0B0452318F3f2AD30CEcB02CAFB5CBD1` | On-chain atomic `list` / `unlist` / `buy` settlement guard (Mainnet Block `#26,579,308`) |
 | **Hardware Profile** | **CPU-Friendly** | 256 KB per-thread quantum state (`16,384 × 4 × Int32`) fits inside per-core CPU L2 cache |
 
 ---

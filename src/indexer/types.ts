@@ -45,6 +45,26 @@ export interface TokenRecord {
   deployer: string;
 }
 
+export type MarketOrderStatus = "OPEN" | "FILLED" | "CANCELLED";
+
+export interface MarketOrderRecord {
+  id: string;
+  tick: string;
+  seller: string;
+  amt: bigint;
+  priceWei: bigint;
+  status: MarketOrderStatus;
+  listedBlock: bigint;
+  listedTxHash: string;
+  listedTxIndex: number;
+  listedTimestamp: number;
+  buyer?: string;
+  closedBlock?: bigint;
+  closedTxHash?: string;
+  closedTxIndex?: number;
+  closedTimestamp?: number;
+}
+
 export type UndoEntry =
   | {
       kind: "deploy";
@@ -62,6 +82,27 @@ export type UndoEntry =
       from: string;
       to: string;
       amt: string;
+    }
+  | {
+      kind: "list";
+      tick: string;
+      id: string;
+      seller: string;
+      amt: string;
+    }
+  | {
+      kind: "unlist";
+      tick: string;
+      id: string;
+      seller: string;
+      amt: string;
+    }
+  | {
+      kind: "buy";
+      tick: string;
+      id: string;
+      buyer: string;
+      amt: string;
     };
 
 export type PipelineStageName =
@@ -75,6 +116,9 @@ export type SettlementOutcomeCode =
   | "APPLIED_DEPLOY"
   | "APPLIED_MINT"
   | "APPLIED_TRANSFER"
+  | "APPLIED_LIST"
+  | "APPLIED_UNLIST"
+  | "APPLIED_BUY"
   | "REJECT_INTERNAL_TX"
   | "REJECT_UNSUPPORTED_TX_TYPE"
   | "REJECT_REVERTED"
@@ -91,6 +135,8 @@ export type SettlementOutcomeCode =
   | "REJECT_PARSE_ERR_SCHEMA"
   | "REJECT_SELF_TO_REQUIRED"
   | "REJECT_ZERO_ADDRESS_TRANSFER"
+  | "REJECT_MARKET_NOT_ACTIVE"
+  | "REJECT_MARKET_TO_REQUIRED"
   | "REJECT_TICK_EXISTS"
   | "REJECT_TICK_NOT_FOUND"
   | "REJECT_SUPPLY_EXHAUSTED"
@@ -100,7 +146,13 @@ export type SettlementOutcomeCode =
   | "REJECT_UNKNOWN_ANCHOR_BLOCK"
   | "REJECT_QUANTUM_SCORE"
   | "REJECT_ONE_MINT_PER_BLOCK"
-  | "REJECT_INSUFFICIENT_BALANCE";
+  | "REJECT_INSUFFICIENT_BALANCE"
+  | "REJECT_ORDER_EXISTS"
+  | "REJECT_ORDER_NOT_FOUND"
+  | "REJECT_ORDER_NOT_OPEN"
+  | "REJECT_NOT_ORDER_SELLER"
+  | "REJECT_SELF_BUY"
+  | "REJECT_PRICE_MISMATCH";
 
 export interface TxSettlementRecord {
   blockNumber: bigint;
@@ -108,7 +160,7 @@ export interface TxSettlementRecord {
   txHash: string;
   from?: string;
   to?: string | null;
-  op: "deploy" | "mint" | "transfer" | null;
+  op: "deploy" | "mint" | "transfer" | "list" | "unlist" | "buy" | null;
   tick: string | null;
   requestedAmt?: string;
   applied: boolean;
@@ -116,6 +168,8 @@ export interface TxSettlementRecord {
   outcome: SettlementOutcomeCode;
   creditedAmt?: string;
   clamped?: boolean;
+  orderId?: string;
+  priceWei?: string;
   bestDetector?: number;
   bestX?: string;
   bestY?: string;
@@ -132,6 +186,9 @@ export interface PipelineMetrics {
   appliedDeploys: number;
   appliedMints: number;
   appliedTransfers: number;
+  appliedLists: number;
+  appliedUnlists: number;
+  appliedBuys: number;
 }
 
 export interface BlockCommitResult {

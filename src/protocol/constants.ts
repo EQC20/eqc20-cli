@@ -12,6 +12,15 @@ export const CURVE_MAX_BONUS_BPS = 4_600; // +46% ppm ceiling at 100% minted (~4
 export const DEFAULT_GENESIS_PPM = 39_000; // ~30s initial 16-thread mint -> ~120s at tail (56,940 ppm)
 export const SINGLE_MINT_PER_ADDR_PER_BLOCK_HEIGHT = 26_579_170n; // Forward-only Mainnet activation height: max 1 applied mint per address per block
 
+// EQC-20 L1 Atomic Marketplace Settlement Guard (Ethereum Mainnet Block #26,579,308)
+export const EQC20_MARKET_ADDRESS = "0xc735fdbd0b0452318f3f2ad30cecb02cafb5cbd1" as const;
+export const EQC20_MARKET_CHECKSUM = "0xC735FDbd0B0452318F3f2AD30CEcB02CAFB5CBD1" as const;
+export const EQC20_MARKET_ACTIVATION_HEIGHT = 26_579_308n;
+export const EQC20_MARKET_FEE_BPS = 100; // 1.00% protocol fee (99.00% direct to seller)
+export const EQC20_MARKET_MIN_PRICE_WEI = 100n;
+export const EQC20_MARKET_MAX_PRICE_WEI: bigint = (1n << 88n) - 1n; // ~309,485,009 ETH (uint88 packed slot)
+export const ORDER_ID_HEX_LEN = 32; // 16-byte (128-bit) lowercase hex order identifier
+
 export const MIN_CALLDATA_BYTES = 7;
 export const MAX_CALLDATA_BYTES = 192;
 export const SEED_PREIMAGE_BYTES = 148;
@@ -84,12 +93,39 @@ export interface TransferPayload {
   amt: string;
 }
 
+export interface ListPayload {
+  ok: true;
+  op: "list";
+  id: string;
+  tick: string;
+  amt: string;
+  price: string;
+}
+
+export interface UnlistPayload {
+  ok: true;
+  op: "unlist";
+  id: string;
+}
+
+export interface BuyPayload {
+  ok: true;
+  op: "buy";
+  id: string;
+}
+
 export interface ParseFailure {
   ok: false;
   code: ParserErrorCode;
 }
 
-export type ParseSuccess = DeployPayload | MintPayload | TransferPayload;
+export type ParseSuccess =
+  | DeployPayload
+  | MintPayload
+  | TransferPayload
+  | ListPayload
+  | UnlistPayload
+  | BuyPayload;
 export type ParseResult = ParseSuccess | ParseFailure;
 
 export interface SeedContextBase {
