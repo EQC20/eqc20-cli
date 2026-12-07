@@ -708,20 +708,26 @@ export class SqliteStateStore {
     };
   }
 
-  getRecentMarketActivity(opts?: {
+  queryMarketActivity(opts?: {
     tick?: string;
     address?: string;
+    kind?: "LIST" | "SALE" | "CANCEL";
+    offset?: number;
     limit?: number;
-  }): MarketActivityItem[] {
+  }): { total: number; offset: number; limit: number; activity: MarketActivityItem[] } {
     const filterTick = opts?.tick ? opts.tick.toUpperCase() : null;
     const filterAddr = opts?.address ? opts.address.toLowerCase() : null;
-    const limit = sanitizeQueryLimit(opts?.limit, 50, 200);
-    if (limit === 0) return [];
+    const filterKind = opts?.kind ?? null;
+    const offset =
+      opts?.offset !== undefined && Number.isFinite(opts.offset)
+        ? Math.max(0, Math.trunc(opts.offset))
+        : 0;
+    const limit = sanitizeQueryLimit(opts?.limit, 25, 200);
 
     const events: MarketActivityItem[] = [];
     for (const o of this.getEffectiveOrdersList()) {
       if (filterTick && o.tick !== filterTick) continue;
-      if (!filterAddr || o.seller === filterAddr) {
+      if ((!filterKind || filterKind === "LIST") && (!filterAddr || o.seller === filterAddr)) {
         events.push({
           kind: "LIST",
           orderId: o.id,
@@ -736,6 +742,7 @@ export class SqliteStateStore {
         });
       }
       if (
+        (!filterKind || filterKind === "SALE") &&
         o.status === "FILLED" &&
         o.closedBlock !== undefined &&
         (!filterAddr || o.seller === filterAddr || o.buyer === filterAddr)
@@ -754,6 +761,7 @@ export class SqliteStateStore {
           timestamp: o.closedTimestamp ?? 0,
         });
       } else if (
+        (!filterKind || filterKind === "CANCEL") &&
         o.status === "CANCELLED" &&
         o.closedBlock !== undefined &&
         (!filterAddr || o.seller === filterAddr)
@@ -779,7 +787,27 @@ export class SqliteStateStore {
       return a.kind === "SALE" ? -1 : 1;
     });
 
-    return events.slice(0, limit);
+    return {
+      total: events.length,
+      offset,
+      limit,
+      activity: limit > 0 ? events.slice(offset, offset + limit) : [],
+    };
+  }
+
+  getRecentMarketActivity(opts?: {
+    tick?: string;
+    address?: string;
+    kind?: "LIST" | "SALE" | "CANCEL";
+    limit?: number;
+  }): MarketActivityItem[] {
+    return this.queryMarketActivity({
+      tick: opts?.tick,
+      address: opts?.address,
+      kind: opts?.kind,
+      offset: 0,
+      limit: opts?.limit ?? 50,
+    }).activity;
   }
 
   getTip(): StoredBlockHeader | null {
