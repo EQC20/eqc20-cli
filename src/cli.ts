@@ -329,6 +329,9 @@ export async function resolveLiveTokenMeta(opts: {
 }): Promise<LiveTokenOnChainMeta> {
   let txHash = opts.deployTxHash?.trim() || "";
 
+  const explicitTick = opts.tick?.trim() ? opts.tick.trim().toUpperCase() : "";
+  const lookupTick = explicitTick || "QNTM";
+
   if (!txHash && opts.serverUrl) {
     const base = opts.serverUrl.replace(/\/+$/, "");
     const r = await fetch(`${base}/api/overview`, { signal: AbortSignal.timeout(8000) });
@@ -336,8 +339,7 @@ export async function resolveLiveTokenMeta(opts: {
       const ov = (await r.json()) as {
         tokens?: Array<{ tick: string; deployTxHash: string }>;
       };
-      const wantTick = (opts.tick || "QNTM").toUpperCase();
-      const found = ov.tokens?.find((t) => t.tick === wantTick) ?? ov.tokens?.[0];
+      const found = ov.tokens?.find((t) => t.tick === lookupTick);
       if (found?.deployTxHash) {
         txHash = found.deployTxHash;
       }
@@ -345,10 +347,9 @@ export async function resolveLiveTokenMeta(opts: {
   }
 
   if (!txHash) {
-    const wantTick = (opts.tick || "QNTM").toUpperCase();
-    throw new CliSetupError(`Genesis Deploy Transaction Not Found for $${wantTick}`, [
-      `Could not resolve $${wantTick} deploy metadata from indexer (${opts.serverUrl || DEFAULT_PUBLIC_SERVER_URL}):`,
-      `1. If $${wantTick} genesis deployment has not been broadcast on Mainnet yet, wait for deployment confirmation and retry \`npm run mine\`;`,
+    throw new CliSetupError(`Genesis Deploy Transaction Not Found for $${lookupTick}`, [
+      `Could not resolve $${lookupTick} deploy metadata from indexer (${opts.serverUrl || DEFAULT_PUBLIC_SERVER_URL}):`,
+      `1. If $${lookupTick} genesis deployment has not been broadcast on Mainnet yet, wait for deployment confirmation and retry \`npm run mine\`;`,
       "2. If you already know the genesis deploy transaction hash, set it explicitly in `.env`:",
       "     EQC20_DEPLOY_TX=0x<64_hex_deploy_tx_hash>",
     ]);
@@ -378,6 +379,11 @@ export async function resolveLiveTokenMeta(opts: {
   const parsed = parseCanonicalCalldata(rawTx.input ?? "0x");
   if (!parsed.ok || parsed.op !== "deploy") {
     throw new Error(`Transaction ${txHash} does not carry a valid canonical EQC-20 deploy payload`);
+  }
+  if (explicitTick && parsed.tick !== explicitTick) {
+    throw new Error(
+      `Deploy transaction ${txHash} deploys $${parsed.tick}, which does not match requested ticker $${explicitTick}`
+    );
   }
 
   const deployBlockNumber = BigInt(receipt.blockNumber);
@@ -499,24 +505,60 @@ export async function runLiveRpcMiner(opts: LiveCliMineOptions): Promise<{
     while (completed < targetRounds && !opts.signal?.aborted) {
       // Query live minted supply & sold-out status from EQC-20 indexer server so targetPpm follows the live curve
       if (indexerBaseUrl) {
-        try {
-          const r = await fetch(`${indexerBaseUrl}/api/tokens/${encodeURIComponent(meta.tick)}`, {
-            signal: AbortSignal.timeout(4000),
-          });
-          if (r.ok) {
-            const d = (await r.json()) as {
-              token?: { exhausted?: boolean; remaining?: string; minted?: string };
-            };
-            if (d.token?.minted && /^\d+$/.test(d.token.minted)) {
-              lastKnownMinted = BigInt(d.token.minted);
+        let supplyLoaded = false;
+        let supplyExhausted = false;
+        let lastSupplyErr = "unknown indexer error";
+        for (let attempt = 0; attempt < 3 && !opts.signal?.aborted; attempt++) {
+          try {
+            const r = await fetch(`${indexerBaseUrl}/api/tokens/${encodeURIComponent(meta.tick)}`, {
+              signal: AbortSignal.timeout(4000),
+            });
+            if (!r.ok) {
+              lastSupplyErr = `HTTP ${r.status}`;
+            } else {
+              const d = (await r.json()) as {
+                token?: { exhausted?: boolean; remaining?: string; minted?: string };
+              };
+              if (d.token?.minted && /^\d+$/.test(d.token.minted)) {
+                lastKnownMinted = BigInt(d.token.minted);
+                supplyLoaded = true;
+                if (
+                  d.token.exhausted ||
+                  d.token.remaining === "0" ||
+                  lastKnownMinted >= meta.max
+                ) {
+                  supplyExhausted = true;
+                }
+                break;
+              }
+              lastSupplyErr = "missing token.minted in indexer response";
             }
-            if (d.token?.exhausted || d.token?.remaining === "0") {
-              log(`[STOP] $${meta.tick} supply is 100% minted out! Exiting cleanly.`);
-              break;
-            }
+          } catch (err) {
+            lastSupplyErr = err instanceof Error ? err.message : String(err);
           }
-        } catch {
-          /* indexer check is optional */
+          if (attempt < 2 && !opts.signal?.aborted) {
+            await new Promise((r) => setTimeout(r, Math.min(300 * (attempt + 1), pollConfirmMs)));
+          }
+        }
+
+        if (opts.signal?.aborted) break;
+
+        if (!supplyLoaded) {
+          if (opts.loop) {
+            log(
+              `[WAIT] Cannot verify live $${meta.tick} supply from indexer (${indexerBaseUrl}: ${lastSupplyErr}) — refusing to mine with stale difficulty; retrying...`
+            );
+            await new Promise((r) => setTimeout(r, pollConfirmMs));
+            continue;
+          }
+          throw new Error(
+            `Failed to query live $${meta.tick} supply from indexer (${indexerBaseUrl}): ${lastSupplyErr}. Refusing to compute PoW difficulty from stale/zero supply.`
+          );
+        }
+
+        if (supplyExhausted) {
+          log(`[STOP] $${meta.tick} supply is 100% minted out! Exiting cleanly.`);
+          break;
         }
       }
 
@@ -693,13 +735,145 @@ export async function runLiveRpcMiner(opts: LiveCliMineOptions): Promise<{
         throw new Error(`Mint transaction ${finalHash} reverted in block #${receipt.blockNumber}`);
       }
 
+      if (receipt.blockNumber <= tipNum || receipt.blockNumber - tipNum > BigInt(meta.drift)) {
+        const driftMsg = `Mint transaction ${finalHash} landed in Block #${receipt.blockNumber}, outside anchor #${tipNum} drift window (1..${meta.drift} blocks)`;
+        log(`[REJECTED ✗] ${driftMsg} — inscription NOT minted.`);
+        if (!opts.loop) {
+          throw new Error(driftMsg);
+        }
+        continue;
+      }
+
+      if (indexerBaseUrl) {
+        const settleWaitStepMs = Math.min(2000, Math.max(25, pollConfirmMs));
+        let verifiedState: "applied" | "rejected" | "unindexed" | "pending" = "pending";
+        let settledOutcome = "";
+        let settledCreditedAmt = requestedAmt;
+        let settledClamped = false;
+        let sawTipPastReceipt = false;
+
+        for (let pollIdx = 0; pollIdx < 8 && !opts.signal?.aborted; pollIdx++) {
+          try {
+            const [addrRes, ovRes] = await Promise.all([
+              fetch(`${indexerBaseUrl}/api/address/${encodeURIComponent(minerChecksum)}`, {
+                signal: AbortSignal.timeout(4000),
+              }),
+              fetch(`${indexerBaseUrl}/api/overview`, {
+                signal: AbortSignal.timeout(4000),
+              }),
+            ]);
+
+            if (addrRes.ok) {
+              const addrData = (await addrRes.json()) as {
+                settlements?: Array<{
+                  txHash?: string;
+                  applied?: boolean;
+                  outcome?: string;
+                  creditedAmt?: string;
+                  clamped?: boolean;
+                }>;
+              };
+              const match = addrData.settlements?.find(
+                (s) => s.txHash?.toLowerCase() === finalHash.toLowerCase()
+              );
+              if (match) {
+                settledOutcome = match.outcome ?? (match.applied ? "APPLIED_MINT" : "REJECTED");
+                if (match.applied) {
+                  verifiedState = "applied";
+                  if (match.creditedAmt) settledCreditedAmt = match.creditedAmt;
+                  settledClamped = Boolean(match.clamped);
+                } else {
+                  verifiedState = "rejected";
+                }
+                break;
+              }
+            }
+
+            if (ovRes.ok) {
+              const ovData = (await ovRes.json()) as { tip?: { number?: string } | null };
+              const idxTip =
+                ovData.tip?.number && /^\d+$/.test(ovData.tip.number)
+                  ? BigInt(ovData.tip.number)
+                  : null;
+              if (idxTip !== null && idxTip >= receipt.blockNumber) {
+                if (sawTipPastReceipt) {
+                  verifiedState = "unindexed";
+                  break;
+                }
+                sawTipPastReceipt = true;
+              }
+            }
+          } catch {
+            /* retry indexer settlement check within bounded window */
+          }
+
+          if (pollIdx < 7 && !opts.signal?.aborted) {
+            await new Promise((r) => setTimeout(r, settleWaitStepMs));
+          }
+        }
+
+        if (verifiedState === "applied") {
+          completed++;
+          log(
+            `[CONFIRMED ✓] Minted ${settledCreditedAmt} $${meta.tick}${
+              settledClamped ? " (CLAMPED final lot)" : ""
+            } in Block #${receipt.blockNumber} (gasUsed=${receipt.gasUsed.toString()}, verified by indexer) [${completed}/${
+              opts.loop ? "∞" : targetRounds
+            }]`
+          );
+          continue;
+        }
+
+        if (verifiedState === "rejected") {
+          log(
+            `[REJECTED BY INDEXER ✗] Tx ${finalHash} succeeded on EVM in Block #${receipt.blockNumber}, but EQC-20 indexer rejected mint (${settledOutcome}).`
+          );
+          if (!opts.loop) {
+            throw new Error(
+              `Mint transaction ${finalHash} rejected by EQC-20 indexer (${settledOutcome})`
+            );
+          }
+          if (settledOutcome === "REJECT_SUPPLY_EXHAUSTED") {
+            log(`[STOP] $${meta.tick} supply is exhausted — exiting cleanly.`);
+            break;
+          }
+          continue;
+        }
+
+        if (verifiedState === "unindexed") {
+          log(
+            `[NOT INDEXED ✗] Indexer synced past Block #${receipt.blockNumber} without settling tx ${finalHash} (possible L1 reorg or rejected envelope).`
+          );
+          if (!opts.loop) {
+            throw new Error(
+              `Mint transaction ${finalHash} was not settled by EQC-20 indexer at Block #${receipt.blockNumber}`
+            );
+          }
+          continue;
+        }
+
+        log(
+          `[L1 INCLUDED · AWAITING INDEXER] Tx ${finalHash} included in Block #${receipt.blockNumber} (gasUsed=${receipt.gasUsed.toString()}); indexer has not caught up yet — run \`npm run balance\` to confirm inscription settlement.`
+        );
+        if (!opts.loop) {
+          break;
+        }
+        continue;
+      }
+
       completed++;
+      const nextMinted = lastKnownMinted + BigInt(requestedAmt);
+      lastKnownMinted = nextMinted > meta.max ? meta.max : nextMinted;
       log(
-        `[CONFIRMED ✓] Minted ${requestedAmt} $${meta.tick} in Block #${receipt.blockNumber} (gasUsed=${receipt.gasUsed.toString()}) [${completed}/${opts.loop ? "∞" : targetRounds}]`
+        `[L1 CONFIRMED ✓] Included ${requestedAmt} $${meta.tick} mint payload in Block #${receipt.blockNumber} (gasUsed=${receipt.gasUsed.toString()}) [${completed}/${opts.loop ? "∞" : targetRounds}]`
       );
     }
 
-    return { mintedRounds: txHashes.length || ( !canBroadcast && lastProofCalldataHex ? 1 : 0 ), txHashes, lastProofCalldataHex };
+    return {
+      mintedRounds: completed || (!canBroadcast && lastProofCalldataHex ? 1 : 0),
+      txHashes,
+      lastProofCalldataHex,
+    };
   } finally {
     await pool.close();
   }
@@ -1540,7 +1714,10 @@ async function main(): Promise<void> {
     const txHash = ((await rpcCall("eth_sendRawTransaction", [signed.rawTransactionHex])) as string) || signed.txHash;
     console.log(`Broadcast Transfer Tx: ${txHash} — waiting for L1 confirmation...`);
     const rc = await waitForReceipt(rpcCall, txHash);
-    console.log(`[CONFIRMED ✓] Included in Block #${rc.blockNumber} (status=${rc.status})`);
+    if (rc.status !== 1) {
+      throw new Error(`Transfer tx ${txHash} reverted in block #${rc.blockNumber}`);
+    }
+    console.log(`[L1 INCLUDED ✓] Included in Block #${rc.blockNumber} (verify inscription balance via \`npm run balance\`)`);
     return;
   }
 
@@ -1579,7 +1756,7 @@ async function main(): Promise<void> {
     const { values } = parseArgs({
       args: rest,
       options: {
-        tick: { type: "string", default: "QNTM" },
+        tick: { type: "string" },
         amt: { type: "string" },
         anchor: { type: "string" },
         ppm: { type: "string", default: String(DEFAULT_GENESIS_PPM) },
@@ -1604,12 +1781,15 @@ async function main(): Promise<void> {
       },
     });
 
+    const explicitCliTick = values.tick?.trim() ? values.tick.trim().toUpperCase() : undefined;
     const resolvedRpc = values["rpc-url"] ?? process.env.EQC20_RPC_URL ?? "";
     const resolvedPrivKey = values["private-key"] ?? process.env.EQC20_PRIVATE_KEY ?? "";
     const resolvedDeployTx =
       values["deploy-tx"] ??
-      (process.env.EQC20_DEPLOY_TX && !isPlaceholderValue(process.env.EQC20_DEPLOY_TX)
-        ? process.env.EQC20_DEPLOY_TX
+      (!explicitCliTick || explicitCliTick === "QNTM"
+        ? process.env.EQC20_DEPLOY_TX && !isPlaceholderValue(process.env.EQC20_DEPLOY_TX)
+          ? process.env.EQC20_DEPLOY_TX
+          : ""
         : "");
     const resolvedServer = values.server || process.env.EQC20_SERVER_URL || DEFAULT_PUBLIC_SERVER_URL;
     const isOfflineBenchmark = Boolean(
@@ -1631,7 +1811,7 @@ async function main(): Promise<void> {
           deployTx: resolvedDeployTx || undefined,
           serverUrl: resolvedServer,
           expectedChainId: BigInt(values["chain-id"]),
-          tick: values.tick,
+          tick: explicitCliTick,
           amt: values.amt,
           threads: values.threads ? Number(values.threads) : undefined,
           count: Number(values.count),
@@ -1649,7 +1829,7 @@ async function main(): Promise<void> {
 
     // Offline / benchmark mode when manual block hashes are provided or no live RPC/key is configured
     const result = await mineQuantumProof({
-      tick: values.tick,
+      tick: explicitCliTick ?? "QNTM",
       amt: values.amt ?? "1000",
       anchor: values.anchor ?? "21350400",
       targetPpm: Number(values.ppm),

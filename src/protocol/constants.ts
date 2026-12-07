@@ -20,6 +20,10 @@ export const EQC20_MARKET_FEE_BPS = 100; // 1.00% protocol fee (99.00% direct to
 export const EQC20_MARKET_MIN_PRICE_WEI = 100n;
 export const EQC20_MARKET_MAX_PRICE_WEI: bigint = (1n << 88n) - 1n; // ~309,485,009 ETH (uint88 packed slot)
 export const ORDER_ID_HEX_LEN = 32; // 16-byte (128-bit) lowercase hex order identifier
+export const EQC20_MARKET_TOPIC_ORDER_CANCELLED =
+  "0x9abe98d7d9ddbcf3e397c0a0cd1441d88cbb48aec1ceddc494e9239419394e50" as const;
+export const EQC20_MARKET_TOPIC_ORDER_FILLED =
+  "0x46c72cadf4cc21d26ad2c5d997836b8f02e2904ed08f5ebd8e460c34bcb6e52c" as const;
 
 export const MIN_CALLDATA_BYTES = 7;
 export const MAX_CALLDATA_BYTES = 192;

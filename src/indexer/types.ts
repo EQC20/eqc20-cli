@@ -1,5 +1,12 @@
 // EQC-20 V1.1 Chain, State Machine, UndoLog & Settlement Telemetry Types (Section 2.5)
 
+export interface ChainReceiptLog {
+  address: string;
+  topics: string[];
+  data: string;
+  logIndex?: number;
+}
+
 export interface ChainTransaction {
   hash: string;
   transactionIndex: number;
@@ -11,6 +18,7 @@ export interface ChainTransaction {
   input: string | Uint8Array;
   receiptStatus: number; // 1 = success, 0 = revert
   isTopLevel?: boolean; // false = internal call trace (ignored per Section 2.5.1)
+  logs?: ChainReceiptLog[]; // Verified L1 receipt logs for Eqc20Market settlement events
 }
 
 export interface ChainBlock {

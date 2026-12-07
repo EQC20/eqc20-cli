@@ -4,6 +4,8 @@ import { availableParallelism } from "node:os";
 import {
   EQC20_MARKET_ACTIVATION_HEIGHT,
   EQC20_MARKET_ADDRESS,
+  EQC20_MARKET_TOPIC_ORDER_CANCELLED,
+  EQC20_MARKET_TOPIC_ORDER_FILLED,
   MAX_U64,
   SINGLE_MINT_PER_ADDR_PER_BLOCK_HEIGHT,
   ZERO_ADDRESS,
@@ -25,9 +27,11 @@ import { SqliteStateStore } from "./storage.ts";
 import type {
   BlockCommitResult,
   ChainBlock,
+  ChainReceiptLog,
   ChainTransaction,
   MarketOrderRecord,
   PipelineMetrics,
+  SettlementOutcomeCode,
   StateSnapshot,
   StoredBlockHeader,
   TokenRecord,
@@ -98,6 +102,78 @@ function isEqc20SettlementRelevant(
   );
 }
 
+const ZERO_PAD_16_HEX = "00000000000000000000000000000000";
+const ZERO_PAD_12_HEX = "000000000000000000000000";
+
+interface VerifiedMarketCloseEvent {
+  kind: "buy" | "unlist";
+  id: string;
+  seller: string;
+  buyer?: string;
+  priceWei?: bigint;
+}
+
+function parseBytes16Topic(topic: string | undefined): string | null {
+  if (typeof topic !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(topic)) return null;
+  const lower = topic.slice(2).toLowerCase();
+  if (lower.slice(32) !== ZERO_PAD_16_HEX) return null;
+  return lower.slice(0, 32);
+}
+
+function parseAddressTopic(topic: string | undefined): string | null {
+  if (typeof topic !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(topic)) return null;
+  const lower = topic.slice(2).toLowerCase();
+  if (lower.slice(0, 24) !== ZERO_PAD_12_HEX) return null;
+  return "0x" + lower.slice(24);
+}
+
+/**
+ * Extracts verified `OrderFilled` and `OrderCancelled` events emitted by `Eqc20Market`
+ * from a non-reverted transaction's receipt logs (supports EIP-7702 / ERC-4337 smart accounts
+ * while strictly keeping `list` restricted to top-level EOA calldata).
+ */
+function extractVerifiedMarketCloseEvents(
+  logs: ChainReceiptLog[] | undefined,
+  marketAddress: string
+): VerifiedMarketCloseEvent[] {
+  if (!Array.isArray(logs) || logs.length === 0) return [];
+  const ordered = [...logs].sort((a, b) => (a.logIndex ?? 0) - (b.logIndex ?? 0));
+  const out: VerifiedMarketCloseEvent[] = [];
+
+  for (const lg of ordered) {
+    if (!lg || typeof lg.address !== "string" || !Array.isArray(lg.topics) || lg.topics.length < 3) {
+      continue;
+    }
+    let logAddr: string;
+    try {
+      logAddr = normalizeAddress20(lg.address);
+    } catch {
+      continue;
+    }
+    if (logAddr !== marketAddress) continue;
+
+    const topic0 = String(lg.topics[0] ?? "").toLowerCase();
+    if (topic0 === EQC20_MARKET_TOPIC_ORDER_FILLED) {
+      if (lg.topics.length !== 4) continue;
+      const id = parseBytes16Topic(lg.topics[1]);
+      const seller = parseAddressTopic(lg.topics[2]);
+      const buyer = parseAddressTopic(lg.topics[3]);
+      if (!id || !seller || !buyer) continue;
+      if (typeof lg.data !== "string" || !/^0x[0-9a-fA-F]{128}$/.test(lg.data)) continue;
+      const priceWei = BigInt("0x" + lg.data.slice(2, 66));
+      out.push({ kind: "buy", id, seller, buyer, priceWei });
+    } else if (topic0 === EQC20_MARKET_TOPIC_ORDER_CANCELLED) {
+      if (lg.topics.length !== 3) continue;
+      const id = parseBytes16Topic(lg.topics[1]);
+      const seller = parseAddressTopic(lg.topics[2]);
+      if (!id || !seller) continue;
+      out.push({ kind: "unlist", id, seller });
+    }
+  }
+
+  return out;
+}
+
 interface Stage2PassedItem {
   tx: ChainTransaction;
   normHash: string;
@@ -105,7 +181,8 @@ interface Stage2PassedItem {
   normTo: string;
   valBig: bigint;
   txNonce: bigint;
-  parsed: ParseSuccess;
+  parsed: ParseSuccess | null;
+  marketCloseLogs: VerifiedMarketCloseEvent[];
 }
 
 export class Eqc20Indexer {
@@ -425,7 +502,7 @@ export class Eqc20Indexer {
         continue;
       }
 
-      if (valBig < 0n) {
+      if (valBig < 0n || nonceBig < 0n || nonceBig > MAX_U64) {
         metrics.stage1Rejected++;
         settlementsByIndex.set(tx.transactionIndex, {
           blockNumber: blockNum,
@@ -441,6 +518,9 @@ export class Eqc20Indexer {
       }
 
       const marketActive = blockNum >= this.marketActivationHeight;
+      const verifiedMarketCloseLogs = marketActive
+        ? extractVerifiedMarketCloseEvents(tx.logs, this.marketAddress)
+        : [];
       let preNormTo: string | null = null;
       if (tx.to !== null && tx.to !== undefined) {
         try {
@@ -449,6 +529,43 @@ export class Eqc20Indexer {
           preNormTo = null;
         }
       }
+
+      const admitViaMarketLogsOrReject = (
+        stage: "STAGE1_ADMISSION" | "STAGE2_LEXICAL",
+        outcome: SettlementOutcomeCode,
+        op: TxSettlementRecord["op"] = null,
+        tick: string | null = null
+      ): void => {
+        if (verifiedMarketCloseLogs.length > 0) {
+          stage2Survivors.push({
+            tx,
+            normHash: normTxHash,
+            normFrom,
+            normTo: preNormTo ?? "",
+            valBig,
+            txNonce: nonceBig,
+            parsed: null,
+            marketCloseLogs: verifiedMarketCloseLogs,
+          });
+          return;
+        }
+        if (stage === "STAGE1_ADMISSION") {
+          metrics.stage1Rejected++;
+        } else {
+          metrics.stage2Rejected++;
+        }
+        settlementsByIndex.set(tx.transactionIndex, {
+          blockNumber: blockNum,
+          transactionIndex: tx.transactionIndex,
+          txHash: normTxHash,
+          op,
+          tick,
+          applied: false,
+          stage,
+          outcome,
+        });
+      };
+
       const mayCarryMarketBuyValue =
         marketActive &&
         preNormTo !== null &&
@@ -456,188 +573,76 @@ export class Eqc20Indexer {
         hasCandidateEnvelope(tx.input);
 
       if (valBig !== 0n && !mayCarryMarketBuyValue) {
-        metrics.stage1Rejected++;
-        settlementsByIndex.set(tx.transactionIndex, {
-          blockNumber: blockNum,
-          transactionIndex: tx.transactionIndex,
-          txHash: normTxHash,
-          op: null,
-          tick: null,
-          applied: false,
-          stage: "STAGE1_ADMISSION",
-          outcome: "REJECT_NONZERO_VALUE",
-        });
+        admitViaMarketLogsOrReject("STAGE1_ADMISSION", "REJECT_NONZERO_VALUE");
         continue;
       }
 
       if (tx.to === null || tx.to === undefined) {
-        metrics.stage1Rejected++;
-        settlementsByIndex.set(tx.transactionIndex, {
-          blockNumber: blockNum,
-          transactionIndex: tx.transactionIndex,
-          txHash: normTxHash,
-          op: null,
-          tick: null,
-          applied: false,
-          stage: "STAGE1_ADMISSION",
-          outcome: "REJECT_CONTRACT_CREATION",
-        });
+        admitViaMarketLogsOrReject("STAGE1_ADMISSION", "REJECT_CONTRACT_CREATION");
         continue;
       }
 
-      let normTo: string;
-      try {
-        normTo = normalizeAddress20(tx.to);
-      } catch {
-        metrics.stage1Rejected++;
-        settlementsByIndex.set(tx.transactionIndex, {
-          blockNumber: blockNum,
-          transactionIndex: tx.transactionIndex,
-          txHash: normTxHash,
-          op: null,
-          tick: null,
-          applied: false,
-          stage: "STAGE1_ADMISSION",
-          outcome: "REJECT_INVALID_TX_FIELDS",
-        });
+      if (preNormTo === null) {
+        admitViaMarketLogsOrReject("STAGE1_ADMISSION", "REJECT_INVALID_TX_FIELDS");
         continue;
       }
-
-      if (nonceBig < 0n || nonceBig > MAX_U64) {
-        metrics.stage1Rejected++;
-        settlementsByIndex.set(tx.transactionIndex, {
-          blockNumber: blockNum,
-          transactionIndex: tx.transactionIndex,
-          txHash: normTxHash,
-          op: null,
-          tick: null,
-          applied: false,
-          stage: "STAGE1_ADMISSION",
-          outcome: "REJECT_INVALID_TX_FIELDS",
-        });
-        continue;
-      }
+      const normTo = preNormTo;
 
       if (!hasCandidateEnvelope(tx.input)) {
-        metrics.stage1Rejected++;
-        settlementsByIndex.set(tx.transactionIndex, {
-          blockNumber: blockNum,
-          transactionIndex: tx.transactionIndex,
-          txHash: normTxHash,
-          op: null,
-          tick: null,
-          applied: false,
-          stage: "STAGE1_ADMISSION",
-          outcome: "REJECT_NON_CANDIDATE_ENVELOPE",
-        });
+        admitViaMarketLogsOrReject("STAGE1_ADMISSION", "REJECT_NON_CANDIDATE_ENVELOPE");
         continue;
       }
 
       // Stage 2: Strict Canonical ASCII JSON + Op-specific tx.to invariants
       const parsed = parseCanonicalCalldata(tx.input);
       if (!parsed.ok) {
-        metrics.stage2Rejected++;
-        settlementsByIndex.set(tx.transactionIndex, {
-          blockNumber: blockNum,
-          transactionIndex: tx.transactionIndex,
-          txHash: normTxHash,
-          op: null,
-          tick: null,
-          applied: false,
-          stage: "STAGE2_LEXICAL",
-          outcome: `REJECT_PARSE_${parsed.code}`,
-        });
+        admitViaMarketLogsOrReject("STAGE2_LEXICAL", `REJECT_PARSE_${parsed.code}`);
         continue;
       }
 
       if (parsed.op !== "buy" && valBig !== 0n) {
-        metrics.stage1Rejected++;
-        settlementsByIndex.set(tx.transactionIndex, {
-          blockNumber: blockNum,
-          transactionIndex: tx.transactionIndex,
-          txHash: normTxHash,
-          op: parsed.op,
-          tick: "tick" in parsed ? parsed.tick : null,
-          applied: false,
-          stage: "STAGE1_ADMISSION",
-          outcome: "REJECT_NONZERO_VALUE",
-        });
+        admitViaMarketLogsOrReject(
+          "STAGE1_ADMISSION",
+          "REJECT_NONZERO_VALUE",
+          parsed.op,
+          "tick" in parsed ? parsed.tick : null
+        );
         continue;
       }
 
       if (parsed.op === "list" || parsed.op === "unlist" || parsed.op === "buy") {
         if (!marketActive) {
-          metrics.stage2Rejected++;
-          settlementsByIndex.set(tx.transactionIndex, {
-            blockNumber: blockNum,
-            transactionIndex: tx.transactionIndex,
-            txHash: normTxHash,
-            op: parsed.op,
-            tick: parsed.op === "list" ? parsed.tick : null,
-            applied: false,
-            stage: "STAGE2_LEXICAL",
-            outcome: "REJECT_MARKET_NOT_ACTIVE",
-          });
+          admitViaMarketLogsOrReject(
+            "STAGE2_LEXICAL",
+            "REJECT_MARKET_NOT_ACTIVE",
+            parsed.op,
+            parsed.op === "list" ? parsed.tick : null
+          );
           continue;
         }
         if (normTo !== this.marketAddress) {
-          metrics.stage2Rejected++;
-          settlementsByIndex.set(tx.transactionIndex, {
-            blockNumber: blockNum,
-            transactionIndex: tx.transactionIndex,
-            txHash: normTxHash,
-            op: parsed.op,
-            tick: parsed.op === "list" ? parsed.tick : null,
-            applied: false,
-            stage: "STAGE2_LEXICAL",
-            outcome: "REJECT_MARKET_TO_REQUIRED",
-          });
+          admitViaMarketLogsOrReject(
+            "STAGE2_LEXICAL",
+            "REJECT_MARKET_TO_REQUIRED",
+            parsed.op,
+            parsed.op === "list" ? parsed.tick : null
+          );
           continue;
         }
       }
 
       if ((parsed.op === "deploy" || parsed.op === "mint") && normTo !== normFrom) {
-        metrics.stage2Rejected++;
-        settlementsByIndex.set(tx.transactionIndex, {
-          blockNumber: blockNum,
-          transactionIndex: tx.transactionIndex,
-          txHash: normTxHash,
-          op: parsed.op,
-          tick: parsed.tick,
-          applied: false,
-          stage: "STAGE2_LEXICAL",
-          outcome: "REJECT_SELF_TO_REQUIRED",
-        });
+        admitViaMarketLogsOrReject("STAGE2_LEXICAL", "REJECT_SELF_TO_REQUIRED", parsed.op, parsed.tick);
         continue;
       }
 
       if (parsed.op === "transfer") {
         if (normTo === ZERO_ADDRESS) {
-          metrics.stage2Rejected++;
-          settlementsByIndex.set(tx.transactionIndex, {
-            blockNumber: blockNum,
-            transactionIndex: tx.transactionIndex,
-            txHash: normTxHash,
-            op: "transfer",
-            tick: parsed.tick,
-            applied: false,
-            stage: "STAGE2_LEXICAL",
-            outcome: "REJECT_ZERO_ADDRESS_TRANSFER",
-          });
+          admitViaMarketLogsOrReject("STAGE2_LEXICAL", "REJECT_ZERO_ADDRESS_TRANSFER", "transfer", parsed.tick);
           continue;
         }
         if (marketActive && normTo === this.marketAddress) {
-          metrics.stage2Rejected++;
-          settlementsByIndex.set(tx.transactionIndex, {
-            blockNumber: blockNum,
-            transactionIndex: tx.transactionIndex,
-            txHash: normTxHash,
-            op: "transfer",
-            tick: parsed.tick,
-            applied: false,
-            stage: "STAGE2_LEXICAL",
-            outcome: "REJECT_MARKET_TO_REQUIRED",
-          });
+          admitViaMarketLogsOrReject("STAGE2_LEXICAL", "REJECT_MARKET_TO_REQUIRED", "transfer", parsed.tick);
           continue;
         }
       }
@@ -650,6 +655,9 @@ export class Eqc20Indexer {
         valBig,
         txNonce: nonceBig,
         parsed,
+        // Direct top-level `buy`/`unlist` to marketAddress is already settled by `parsed` in Stage 5
+        marketCloseLogs:
+          parsed.op === "buy" || parsed.op === "unlist" ? [] : verifiedMarketCloseLogs,
       });
     }
 
@@ -663,7 +671,7 @@ export class Eqc20Indexer {
     const stage3PassedSet = new Set<number>();
 
     for (const item of stage2Survivors) {
-      if (item.parsed.op !== "mint") continue;
+      if (!item.parsed || item.parsed.op !== "mint") continue;
       const txIdx = item.tx.transactionIndex;
       const tok = this.store.getToken(item.parsed.tick);
 
@@ -821,7 +829,7 @@ export class Eqc20Indexer {
 
       const queuesBySenderTick = new Map<string, VerifyBatchTaskItem[]>();
       for (const item of stage2Survivors) {
-        if (item.parsed.op !== "mint") continue;
+        if (!item.parsed || item.parsed.op !== "mint") continue;
         const task = taskByTxIdx.get(item.tx.transactionIndex);
         if (!task) continue;
         const key = `${item.parsed.tick}:${item.normFrom}`;
@@ -908,9 +916,144 @@ export class Eqc20Indexer {
       tMap.set(addr, val);
     };
 
+    const applyMarketCloseLogsForItem = (item: Stage2PassedItem): void => {
+      if (item.marketCloseLogs.length === 0) return;
+      const txIdx = item.tx.transactionIndex;
+      let appliedLogOps = 0;
+      let batchBoughtAmt = 0n;
+      let batchPriceWei = 0n;
+
+      for (const ev of item.marketCloseLogs) {
+        if (ev.kind === "unlist") {
+          const ord = getWorkingOrder(ev.id);
+          if (!ord || ord.status !== "OPEN" || ord.seller !== ev.seller) {
+            continue;
+          }
+          ord.status = "CANCELLED";
+          ord.closedBlock = blockNum;
+          ord.closedTxHash = item.normHash;
+          ord.closedTxIndex = txIdx;
+          ord.closedTimestamp = block.timestamp ?? 0;
+          upsertedOrdersMap.set(ord.id, ord);
+
+          setWorkingBalance(ord.tick, ord.seller, getWorkingBalance(ord.tick, ord.seller) + ord.amt);
+          undoEntries.push({
+            kind: "unlist",
+            tick: ord.tick,
+            id: ord.id,
+            seller: ord.seller,
+            amt: ord.amt.toString(),
+          });
+          metrics.appliedUnlists++;
+          appliedLogOps++;
+
+          if (!item.parsed) {
+            settlementsByIndex.set(txIdx, {
+              blockNumber: blockNum,
+              transactionIndex: txIdx,
+              txHash: item.normHash,
+              from: ord.seller,
+              to: this.marketAddress,
+              op: "unlist",
+              tick: ord.tick,
+              requestedAmt: ord.amt.toString(),
+              orderId: ord.id,
+              priceWei: ord.priceWei.toString(),
+              applied: true,
+              stage: "STAGE5_COMMIT",
+              outcome: "APPLIED_UNLIST",
+            });
+          }
+        } else if (ev.kind === "buy") {
+          const ord = getWorkingOrder(ev.id);
+          if (
+            !ord ||
+            ord.status !== "OPEN" ||
+            ord.seller !== ev.seller ||
+            !ev.buyer ||
+            ev.buyer === ord.seller ||
+            ev.priceWei !== ord.priceWei
+          ) {
+            continue;
+          }
+          ord.status = "FILLED";
+          ord.buyer = ev.buyer;
+          ord.closedBlock = blockNum;
+          ord.closedTxHash = item.normHash;
+          ord.closedTxIndex = txIdx;
+          ord.closedTimestamp = block.timestamp ?? 0;
+          upsertedOrdersMap.set(ord.id, ord);
+
+          setWorkingBalance(ord.tick, ev.buyer, getWorkingBalance(ord.tick, ev.buyer) + ord.amt);
+          undoEntries.push({
+            kind: "buy",
+            tick: ord.tick,
+            id: ord.id,
+            buyer: ev.buyer,
+            amt: ord.amt.toString(),
+          });
+          metrics.appliedBuys++;
+          appliedLogOps++;
+          batchBoughtAmt += ord.amt;
+          batchPriceWei += ord.priceWei;
+
+          if (!item.parsed) {
+            settlementsByIndex.set(txIdx, {
+              blockNumber: blockNum,
+              transactionIndex: txIdx,
+              txHash: item.normHash,
+              from: ev.buyer,
+              to: ord.seller,
+              op: "buy",
+              tick: ord.tick,
+              requestedAmt: batchBoughtAmt.toString(),
+              creditedAmt: batchBoughtAmt.toString(),
+              orderId: ord.id,
+              priceWei: batchPriceWei.toString(),
+              applied: true,
+              stage: "STAGE5_COMMIT",
+              outcome: "APPLIED_BUY",
+            });
+          }
+        }
+      }
+
+      if (!item.parsed && appliedLogOps === 0) {
+        const firstEv = item.marketCloseLogs[0]!;
+        const existing = getWorkingOrder(firstEv.id);
+        const outcome: SettlementOutcomeCode = !existing
+          ? "REJECT_ORDER_NOT_FOUND"
+          : existing.status !== "OPEN"
+            ? "REJECT_ORDER_NOT_OPEN"
+            : firstEv.kind === "unlist"
+              ? "REJECT_NOT_ORDER_SELLER"
+              : firstEv.buyer === existing.seller
+                ? "REJECT_SELF_BUY"
+                : "REJECT_PRICE_MISMATCH";
+        metrics.stage5Rejected++;
+        settlementsByIndex.set(txIdx, {
+          blockNumber: blockNum,
+          transactionIndex: txIdx,
+          txHash: item.normHash,
+          from: firstEv.kind === "buy" ? firstEv.buyer : firstEv.seller,
+          to: this.marketAddress,
+          op: firstEv.kind,
+          tick: existing?.tick ?? null,
+          orderId: firstEv.id,
+          applied: false,
+          stage: "STAGE5_COMMIT",
+          outcome,
+        });
+      }
+    };
+
     for (const item of stage2Survivors) {
       const txIdx = item.tx.transactionIndex;
       const p = item.parsed;
+      if (!p) {
+        applyMarketCloseLogsForItem(item);
+        continue;
+      }
 
       if (p.op === "deploy") {
         if (getWorkingToken(p.tick)) {
@@ -957,6 +1100,7 @@ export class Eqc20Indexer {
           stage: "STAGE5_COMMIT",
           outcome: "APPLIED_DEPLOY",
         });
+        applyMarketCloseLogsForItem(item);
         continue;
       }
 
@@ -1133,6 +1277,7 @@ export class Eqc20Indexer {
           stage: "STAGE5_COMMIT",
           outcome: "APPLIED_TRANSFER",
         });
+        applyMarketCloseLogsForItem(item);
         continue;
       }
 
@@ -1453,15 +1598,32 @@ export class Eqc20Indexer {
         }
       }
       let requestedAmt = rec.requestedAmt;
-      if (!requestedAmt && surv) {
+      let orderId = rec.orderId;
+      let priceWei = rec.priceWei;
+      if (surv?.parsed) {
+        if (!requestedAmt) {
+          if (
+            surv.parsed.op === "mint" ||
+            surv.parsed.op === "transfer" ||
+            surv.parsed.op === "list"
+          ) {
+            requestedAmt = surv.parsed.amt;
+          } else if (surv.parsed.op === "deploy") {
+            requestedAmt = surv.parsed.max;
+          }
+        }
         if (
-          surv.parsed.op === "mint" ||
-          surv.parsed.op === "transfer" ||
-          surv.parsed.op === "list"
+          !orderId &&
+          (surv.parsed.op === "list" || surv.parsed.op === "unlist" || surv.parsed.op === "buy")
         ) {
-          requestedAmt = surv.parsed.amt;
-        } else if (surv.parsed.op === "deploy") {
-          requestedAmt = surv.parsed.max;
+          orderId = surv.parsed.id;
+        }
+        if (!priceWei) {
+          if (surv.parsed.op === "list") {
+            priceWei = surv.parsed.price;
+          } else if (surv.parsed.op === "buy" && surv.valBig > 0n) {
+            priceWei = surv.valBig.toString();
+          }
         }
       }
       return {
@@ -1469,6 +1631,8 @@ export class Eqc20Indexer {
         from: fromAddr,
         to: toAddr,
         requestedAmt,
+        ...(orderId !== undefined ? { orderId } : {}),
+        ...(priceWei !== undefined ? { priceWei } : {}),
       };
     });
     const appliedCount =

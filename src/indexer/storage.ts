@@ -49,6 +49,8 @@ interface RawSettlementRow {
   outcome: TxSettlementRecord["outcome"];
   credited_amt: string | null;
   clamped: number | null;
+  order_id: string | null;
+  price_wei: string | null;
 }
 
 function mapRawSettlementRow(r: RawSettlementRow): TxSettlementRecord {
@@ -66,6 +68,8 @@ function mapRawSettlementRow(r: RawSettlementRow): TxSettlementRecord {
     outcome: r.outcome,
     creditedAmt: r.credited_amt ?? undefined,
     clamped: r.clamped === null ? undefined : r.clamped === 1,
+    orderId: r.order_id ?? undefined,
+    priceWei: r.price_wei ?? undefined,
   };
 }
 
@@ -209,6 +213,8 @@ export class SqliteStateStore {
         outcome TEXT NOT NULL,
         credited_amt TEXT,
         clamped INTEGER,
+        order_id TEXT,
+        price_wei TEXT,
         PRIMARY KEY (block_number, tx_index)
       );
 
@@ -243,6 +249,19 @@ export class SqliteStateStore {
         ON market_orders (seller, status);
     `);
 
+    // Backwards-compatible migration for existing SQLite databases created before order_id/price_wei columns
+    const settlementCols = new Set(
+      (this.db.prepare("PRAGMA table_info(settlements)").all() as Array<{ name: string }>).map(
+        (c) => c.name
+      )
+    );
+    if (!settlementCols.has("order_id")) {
+      this.db.exec("ALTER TABLE settlements ADD COLUMN order_id TEXT");
+    }
+    if (!settlementCols.has("price_wei")) {
+      this.db.exec("ALTER TABLE settlements ADD COLUMN price_wei TEXT");
+    }
+
     this.stmtInsertBlock = this.db.prepare(
       `INSERT INTO blocks (number, hash, parent_hash, timestamp, tx_count, applied_count)
        VALUES (?, ?, ?, ?, ?, ?)`
@@ -273,8 +292,8 @@ export class SqliteStateStore {
     );
     this.stmtInsertSettlement = this.db.prepare(
       `INSERT INTO settlements (
-         block_number, tx_index, tx_hash, from_addr, to_addr, op, tick, requested_amt, applied, stage, outcome, credited_amt, clamped
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         block_number, tx_index, tx_hash, from_addr, to_addr, op, tick, requested_amt, applied, stage, outcome, credited_amt, clamped, order_id, price_wei
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     this.stmtRecentBlocks = this.db.prepare(
       "SELECT number, hash, parent_hash, timestamp, tx_count, applied_count FROM blocks ORDER BY number DESC LIMIT ?"
@@ -667,7 +686,7 @@ export class SqliteStateStore {
     const filterBuyer = opts?.buyer ? opts.buyer.toLowerCase() : null;
     const sortMode = opts?.sort ?? (filterStatus === "OPEN" ? "price_asc" : "recent");
     const offset = Number.isFinite(opts?.offset) ? Math.max(0, Math.trunc(opts!.offset!)) : 0;
-    const limit = sanitizeQueryLimit(opts?.limit, 60, 200);
+    const limit = sanitizeQueryLimit(opts?.limit, 60, 10_000);
 
     const matched = this.getEffectiveOrdersList().filter((o) => {
       if (filterTick && o.tick !== filterTick) return false;
@@ -899,27 +918,14 @@ export class SqliteStateStore {
   }
 
   getTokenHolderCount(tick: string): number {
-    if (this.useCommittedSnapshot()) {
-      const liveMap = this.balances.get(tick);
-      const diffMap = this.committedOverlay!.origBalances.get(tick);
-      if (!liveMap && !diffMap) return 0;
-      if (!diffMap) return liveMap?.size ?? 0;
-      let count = liveMap?.size ?? 0;
-      for (const [addr, origBal] of diffMap.entries()) {
-        const currentlyHas = (liveMap?.get(addr) ?? 0n) > 0n;
-        const origHas = origBal !== null && origBal > 0n;
-        if (origHas && !currentlyHas) count++;
-        else if (!origHas && currentlyHas) count--;
-      }
-      return count;
-    }
-    return this.balances.get(tick)?.size ?? 0;
+    return this.getSortedHoldersInternal(tick).length;
   }
 
-  private getSortedHoldersInternal(tick: string): Array<{ address: string; balance: bigint }> {
+  private getSortedUnlockedBalances(tick: string): Array<{ address: string; balance: bigint }> {
+    const t = tick.toUpperCase();
     if (this.useCommittedSnapshot()) {
-      const liveMap = this.balances.get(tick);
-      const diffMap = this.committedOverlay!.origBalances.get(tick);
+      const liveMap = this.balances.get(t);
+      const diffMap = this.committedOverlay!.origBalances.get(t);
       if (!liveMap && !diffMap) return [];
       const merged = new Map<string, bigint>();
       if (liveMap) {
@@ -940,14 +946,65 @@ export class SqliteStateStore {
         .map(([address, balance]) => ({ address, balance }))
         .sort((a, b) => (b.balance > a.balance ? 1 : b.balance < a.balance ? -1 : a.address.localeCompare(b.address)));
     }
-    const cached = this.sortedHoldersCache.get(tick);
-    if (cached) return cached;
-    const map = this.balances.get(tick);
+    const map = this.balances.get(t);
     if (!map) return [];
-    const sorted = Array.from(map.entries())
+    return Array.from(map.entries())
       .map(([address, balance]) => ({ address, balance }))
       .sort((a, b) => (b.balance > a.balance ? 1 : b.balance < a.balance ? -1 : a.address.localeCompare(b.address)));
-    this.sortedHoldersCache.set(tick, sorted);
+  }
+
+  /**
+   * Computes sorted token holders including both unlocked balances and seller tokens locked in OPEN market orders,
+   * so listing 100% of a wallet's tokens never hides the owner from `holderCount` or the Holders Leaderboard.
+   */
+  private getSortedHoldersInternal(tick: string): Array<{ address: string; balance: bigint }> {
+    const t = tick.toUpperCase();
+    if (this.useCommittedSnapshot()) {
+      const liveMap = this.balances.get(t);
+      const diffMap = this.committedOverlay!.origBalances.get(t);
+      const merged = new Map<string, bigint>();
+      if (liveMap) {
+        for (const [addr, bal] of liveMap.entries()) {
+          if (bal > 0n) merged.set(addr, bal);
+        }
+      }
+      if (diffMap) {
+        for (const [addr, origBal] of diffMap.entries()) {
+          if (origBal === null || origBal === 0n) {
+            merged.delete(addr);
+          } else {
+            merged.set(addr, origBal);
+          }
+        }
+      }
+      for (const ord of this.getEffectiveOrdersList()) {
+        if (ord.tick === t && ord.status === "OPEN") {
+          merged.set(ord.seller, (merged.get(ord.seller) ?? 0n) + ord.amt);
+        }
+      }
+      return Array.from(merged.entries())
+        .map(([address, balance]) => ({ address, balance }))
+        .sort((a, b) => (b.balance > a.balance ? 1 : b.balance < a.balance ? -1 : a.address.localeCompare(b.address)));
+    }
+    const cached = this.sortedHoldersCache.get(t);
+    if (cached) return cached;
+    const merged = new Map<string, bigint>();
+    const map = this.balances.get(t);
+    if (map) {
+      for (const [addr, bal] of map.entries()) {
+        if (bal > 0n) merged.set(addr, bal);
+      }
+    }
+    for (const ord of this.marketOrders.values()) {
+      if (ord.tick === t && ord.status === "OPEN") {
+        merged.set(ord.seller, (merged.get(ord.seller) ?? 0n) + ord.amt);
+      }
+    }
+    if (merged.size === 0) return [];
+    const sorted = Array.from(merged.entries())
+      .map(([address, balance]) => ({ address, balance }))
+      .sort((a, b) => (b.balance > a.balance ? 1 : b.balance < a.balance ? -1 : a.address.localeCompare(b.address)));
+    this.sortedHoldersCache.set(t, sorted);
     return sorted;
   }
 
@@ -1033,7 +1090,7 @@ export class SqliteStateStore {
     appliedOnly?: boolean;
   }): RawSettlementRow[] {
     const cols = `block_number, tx_index, tx_hash, from_addr, to_addr, op, tick,
-                  requested_amt, applied, stage, outcome, credited_amt, clamped`;
+                  requested_amt, applied, stage, outcome, credited_amt, clamped, order_id, price_wei`;
 
     // Dual-index UNION fast path for address queries: bounds each index scan to `limit` rows!
     if (opts.address) {
@@ -1335,7 +1392,9 @@ export class SqliteStateStore {
             s.stage,
             s.outcome,
             s.creditedAmt ?? null,
-            s.clamped === undefined ? null : s.clamped ? 1 : 0
+            s.clamped === undefined ? null : s.clamped ? 1 : 0,
+            s.orderId ?? null,
+            s.priceWei ?? null
           );
         }
       }
@@ -1385,6 +1444,7 @@ export class SqliteStateStore {
     if (mutations.upsertedOrders) {
       for (const ord of mutations.upsertedOrders) {
         this.marketOrders.set(ord.id, { ...ord });
+        this.sortedHoldersCache.delete(ord.tick);
       }
     }
     if (this.persistSettlements) {
@@ -1612,7 +1672,7 @@ export class SqliteStateStore {
         ? (this.db
             .prepare(
               `SELECT block_number, tx_index, tx_hash, from_addr, to_addr, op, tick,
-                      requested_amt, applied, stage, outcome, credited_amt, clamped
+                      requested_amt, applied, stage, outcome, credited_amt, clamped, order_id, price_wei
                FROM settlements
                WHERE block_number = ?
                ORDER BY tx_index DESC`
@@ -1694,10 +1754,14 @@ export class SqliteStateStore {
       }
     }
     for (const id of deletedOrderIds) {
+      const prevOrd = this.marketOrders.get(id);
+      if (prevOrd) this.sortedHoldersCache.delete(prevOrd.tick);
       this.marketOrders.delete(id);
     }
     for (const id of upsertedOrderIds) {
-      this.marketOrders.set(id, { ...workingOrders.get(id)! });
+      const ord = workingOrders.get(id)!;
+      this.marketOrders.set(id, { ...ord });
+      this.sortedHoldersCache.delete(ord.tick);
     }
 
     this.blocksByNumber.delete(target.number);
@@ -1733,7 +1797,7 @@ export class SqliteStateStore {
     const balancesOut: Record<string, Record<string, string>> = {};
     const sortedTicks = Array.from(candidateTicks).sort();
     for (const tick of sortedTicks) {
-      const holders = this.getTokenHolders(tick);
+      const holders = this.getSortedUnlockedBalances(tick);
       if (holders.length > 0) {
         const inner: Record<string, string> = {};
         for (const h of holders) {
@@ -1808,6 +1872,42 @@ export class SqliteStateStore {
       .prepare("SELECT COUNT(*) AS cnt FROM undo_logs")
       .get() as { cnt: number | bigint };
     return Number(row.cnt);
+  }
+
+  getMeta(key: string): string | undefined {
+    const row = this.db
+      .prepare("SELECT value FROM meta WHERE key = ?")
+      .get(key) as { value: string } | undefined;
+    return row?.value;
+  }
+
+  setMeta(key: string, value: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO meta (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+      )
+      .run(key, value);
+  }
+
+  /**
+   * Atomically rolls back indexed blocks down to `targetTipNumber` (inclusive) via UndoLog.
+   * Pass `targetTipNumber < earliest.number` (e.g. `-1n`) to roll back all blocks to empty state.
+   */
+  async rollbackToHeight(targetTipNumber: bigint): Promise<number> {
+    return this.runAtomicBatch(
+      async () => {
+        let rolledBackCount = 0;
+        while (true) {
+          const tipNow = this.getTip();
+          if (!tipNow || tipNow.number <= targetTipNumber) break;
+          this.rollbackTipBlock();
+          rolledBackCount++;
+        }
+        return rolledBackCount;
+      },
+      { multiStep: true }
+    );
   }
 
   close(): void {
